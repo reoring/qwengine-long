@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #include "model/workspace.h"
 
 #include "core/device.h"
@@ -87,6 +88,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.options = o;
   w.tokens = c.take<int32_t>(T + 1);
   w.positions = c.take<int32_t>(T);
+  w.mrope_pos = c.take<int32_t>(3 * (T + 4));
+  w.vision_chunk_pos = c.take<int32_t>(T);
   w.seq = c.take<uint32_t>(4);
 
   w.X = c.take<float>(T * dims::kStreamHidden);

@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // CUDA kernels for DFlash2 block-diffusion speculative decoding (Qwen4-35B-A3B):
@@ -153,5 +154,42 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
                               cudaStream_t stream);
+
+// Quantizes `rows` selected rows of FP8 lm_head [vocab][2048] into NVFP4 E2M1 (group size 16)
+// for a 2x-larger L2-resident draft head (e.g. 65536 rows = 72 MiB < 96 MiB L2).
+void dflash_quantize_draft_head_nvfp4(const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
+                                      const std::int32_t* vocab, std::int32_t rows,
+                                      std::uint8_t* dst_codes, std::uint8_t* dst_scales,
+                                      float* dst_row_scales, cudaStream_t stream);
+
+// L2-resident NVFP4 draft head GEMM: x BF16 [rows][2048] x W_nvfp4 [N][2048]^T -> logits FP32 [rows][N].
+// Supports 1 <= rows <= 8, N multiple of 16.
+void dflash_draft_head_nvfp4(const __nv_bfloat16* x, std::int32_t rows,
+                             const std::uint8_t* codes, const std::uint8_t* scales,
+                             const float* row_scales, std::int32_t N, float* logits,
+                             cudaStream_t stream);
+
+// Quantizes BF16 matrix [N][K] to NVFP4 E2M1 (group size 16). If `interleave_halves == true`,
+// row 2*j comes from src row j and row 2*j+1 comes from src row N/2 + j (interleaved gate|up).
+void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t N, std::int32_t K,
+                                   bool interleave_halves, std::uint8_t* dst_codes,
+                                   std::uint8_t* dst_scales, float* dst_row_scales,
+                                   cudaStream_t stream);
+
+// DFlash2 NVFP4 MLP gate|up (interleaved [12288][2048]) + fused SwiGLU -> BF16 [B][6144].
+void dflash_mlp_gate_up_nvfp4_swiglu(const __nv_bfloat16* x, std::int32_t B,
+                                     const std::uint8_t* codes, const std::uint8_t* scales,
+                                     const float* row_scales, __nv_bfloat16* out,
+                                     cudaStream_t stream);
+
+// DFlash2 NVFP4 MLP down_proj ([2048][6144]) -> BF16 [B][2048].
+void dflash_mlp_down_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
+                           const std::uint8_t* scales, const float* row_scales,
+                           __nv_bfloat16* out, cudaStream_t stream);
+
+// Generic DFlash2 NVFP4 linear (K=2048, N multiple of 16, 1 <= B <= 8) -> BF16 [B][N].
+void dflash_linear_k2048_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
+                               const std::uint8_t* scales, const float* row_scales, std::int32_t N,
+                               __nv_bfloat16* out, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

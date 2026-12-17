@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #include "model/step_graph.h"
 
 #include "core/device.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -183,10 +185,12 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     ModelState& st = rt_.state();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     StepIo io;
-    io.T         = T;
-    io.tokens    = in_dev_->tokens;
-    io.positions = in_dev_->positions;
-    io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    io.T              = T;
+    io.tokens         = in_dev_->tokens;
+    io.positions      = in_dev_->positions;
+    io.pass           = T == 1 ? Pass::Decode : Pass::Verify;
+    io.ple_history    = in_dev_->ple_history;
+    io.rope_delta_dev = &in_dev_->rope_delta;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -221,7 +225,13 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         }
         // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
         // draft pass while leaving 42 SMs immediately available on RTX 5090.
-        constexpr int32_t kBackgroundFoldCtas = 128;
+        static const int32_t kBackgroundFoldCtas = [] {
+            if (const char* env = std::getenv("QWENGINE_FOLD_CTAS")) {
+                const int v = std::atoi(env);
+                if (v >= 0 && v <= 512) return v;
+            }
+            return 128;
+        }();
         const bool overlap_fold               = draft || dflash_;
         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
@@ -330,8 +340,11 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->k          = k;
     in_host_->length     = p0;
     in_host_->seq        = seq;
-    in_host_->draft_kind = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
-                           std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    in_host_->draft_kind     = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
+                               std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    in_host_->ple_history[0] = rt_.ngram_history().prev1;
+    in_host_->ple_history[1] = rt_.ngram_history().prev2;
+    in_host_->rope_delta     = rt_.rope_delta();
 
     if (graph && !graphs_[std::size_t(T)]) {
         auto& g = graphs_[std::size_t(T)];
@@ -343,8 +356,12 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();
-    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch.
-    rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM unless VRAM-resident.
+    if (rt_.ple_store().is_vram_resident()) {
+        rt_.ple_store().add_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else {
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    }
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);

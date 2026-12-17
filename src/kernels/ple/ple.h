@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Per-layer n-gram embedding (PLE), applied before layer 1's attention GR.
@@ -26,6 +27,22 @@ namespace qwengine::kernels {
 // E is BF16 [T][2048].
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
                  cudaStream_t stream);
+
+struct PleVramTable {
+    const std::uint8_t* table   = nullptr;  // contiguous [total_rows][128] FP8 E4M3 in VRAM
+    std::int64_t multipliers[3] = {};
+    std::int64_t head_sizes[16] = {};
+    std::int64_t head_offsets[16] = {};
+    std::int32_t eos            = 248044;
+    float weight_scale          = 1.0f;
+};
+
+// GPU-side n-gram hash + gather + FP8->BF16 dequant directly from VRAM-resident PLE table.
+// `history_dev` (if non-null) points to device [prev1, prev2] (for CUDA graphs); otherwise
+// `prev1_host` / `prev2_host` are used (for eager prefill).
+void ple_dequant_vram(const PleVramTable& tbl, const std::int32_t* tokens, std::int32_t T,
+                      const std::int32_t* history_dev, std::int32_t prev1_host,
+                      std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
 
 struct PleMixWeights {
     const float* norm_key    = nullptr; // [8192] (1+w)

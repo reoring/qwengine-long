@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 // Modified for qwengine from cinference:src/ops/kernel/rope.cuh @ 383e5db. See NOTICE.
 // Only the text 1-D rotation is kept; the frequency table is HF's float32 table (rope_freq.h).
 #pragma once
@@ -56,6 +57,19 @@ __device__ __forceinline__ void qsa_rope_sincos(std::int32_t position, int frequ
     const float angle =
         __fmul_rn(static_cast<float>(position), __uint_as_float(kQsaRopeInvFreqDevice[frequency]));
     sincosf(angle, sine, cosine);
+}
+
+// Qwen4 interleaved 3D mRoPE (mrope_section = [11, 11, 10], rotary_dim = 64 -> 32 pairs):
+// pair f uses axis f % 3 (11 T pairs, 11 H pairs, 10 W pairs). When mrope_pos is null (1D text or
+// decode after vision), every axis equals seq_pos + *rope_delta_dev.
+__device__ __forceinline__ std::int32_t qsa_rope_position(
+    std::int32_t seq_pos, int token, int frequency, const std::int32_t* __restrict__ mrope_pos,
+    std::int32_t mrope_ld, std::int32_t rope_delta) {
+    if (mrope_pos != nullptr) {
+        const int axis = frequency % 3;
+        return mrope_pos[static_cast<std::int64_t>(axis) * mrope_ld + token];
+    }
+    return seq_pos + rope_delta;
 }
 
 // The rotation is pinned to one contraction so every kernel that rotates a pair agrees bit for bit:

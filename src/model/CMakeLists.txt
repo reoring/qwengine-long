@@ -1,3 +1,4 @@
+# RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 # qwengine_model: config, safetensors weight loader, per-sequence state, workspace,
 # forward composition, CUDA step graphs, and ModelRuntime.
 set(QWENGINE_MODEL_SOURCES
@@ -8,6 +9,7 @@ set(QWENGINE_MODEL_SOURCES
   state.cpp
   step_graph.cpp
   step_kernels.cu
+  vision_encoder.cpp
   weights.cpp
   workspace.cpp
 )

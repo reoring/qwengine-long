@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 // Modified for qwengine from cinference:include/ninfer/types.h @ 383e5db. See NOTICE.
 // qwengine changes: text-only single-request API for Qwen4-35B-A3B (direct safetensors loading,
 // GPU-resident NVFP4 MoE experts, RAM/mmap FP8 PLE table, MTP + prompt-lookup speculation).
@@ -257,9 +258,21 @@ enum class ChatRole : std::uint8_t {
     Tool,
 };
 
+struct MessagePart {
+    enum class Kind : std::uint8_t {
+        Text,
+        ImageUrl,
+    };
+    Kind kind = Kind::Text;
+    std::string text;       // Kind::Text
+    std::string image_url;  // Kind::ImageUrl ("data:image/...;base64,..." or "http://...")
+};
+
 struct ChatMessage {
     ChatRole role = ChatRole::User;
     std::string content;
+    // Optional multimodal content parts. When non-empty, parts take precedence over `content`.
+    std::vector<MessagePart> parts;
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;

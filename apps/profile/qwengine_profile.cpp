@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 // Layer-by-layer CUDA event micro-profiler for Qwen4-35B-A3B decode/verify steps.
 // Breaks down exact GPU microseconds per stage (GR, GDN, QSA, MoE, lm_head, MTP) on RTX 5090.
 
@@ -71,13 +72,17 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     for (int32_t i = 0; i < T; ++i) h_pos[i] = rt.position() + i;
     CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
-    rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    if (!rt.ple_store().is_vram_resident()) {
+        rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    }
 
     StepIo io;
     io.T         = T;
     io.tokens    = ws.tokens;
     io.positions = ws.positions;
     io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    io.ple_prev1 = rt.ngram_history().prev1;
+    io.ple_prev2 = rt.ngram_history().prev2;
 
     Timer timer;
     std::map<std::string, double> us;
@@ -108,7 +113,12 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             if (l == dims::kPleLayer) {
                 us["02_ple_L1"] += timer.measure_us(s, [&] {
                     const PleWeights& pw = wts.ple();
-                    k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                    if (fwd.context().ple_vram.table != nullptr) {
+                        k::ple_dequant_vram(fwd.context().ple_vram, io.tokens, T, nullptr,
+                                            io.ple_prev1, io.ple_prev2, ws.E, s);
+                    } else {
+                        k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                    }
                     dense_fp8(ws.E, pw.key, k::linear_store_bf16(ws.K));
                     dense_fp8(ws.E, pw.value, k::linear_store_bf16(ws.V));
                     const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data, pw.conv.data};
@@ -250,9 +260,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                            L.attention_conv.base_kernel, B, ws.dflash_conv_in, s);
                 });
                 us["22_df_qkv_rope_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
-                                  k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    if (L.qkv_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
+                        k::dflash_linear_k2048_nvfp4(ws.dflash_conv_in, B, L.qkv_nvfp4.codes,
+                                                     L.qkv_nvfp4.scales, L.qkv_nvfp4.row_scales,
+                                                     L.qkv_nvfp4.n, ws.dflash_qkv, s);
+                    } else {
+                        k::linear_fp8(ws.dflash_conv_in, B, fp8(L.qkv_proj),
+                                      k::linear_store_bf16(ws.dflash_qkv), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    }
                     k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
                                            cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v,
                                            s);
@@ -265,9 +281,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                             ws.dflash_attn_out, ws.dflash_attn_ws, s);
                 });
                 us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    if (L.o_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
+                        k::dflash_linear_k2048_nvfp4(ws.dflash_attn_out, B, L.o_nvfp4.codes,
+                                                     L.o_nvfp4.scales, L.o_nvfp4.row_scales,
+                                                     L.o_nvfp4.n, ws.dflash_sub_out, s);
+                    } else {
+                        k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
+                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    }
                     k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                                       L.attention_conv.base_kernel, ws.dflash_x,
                                                       L.post_attention_layernorm, B, 0,
@@ -281,12 +303,21 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                            B, ws.dflash_conv_in, s);
                 });
                 us["25_df_mlp_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
-                                  k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
-                    k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    if (L.gate_up_nvfp4.codes != nullptr && !rt.options().dense_bf16) {
+                        k::dflash_mlp_gate_up_nvfp4_swiglu(
+                            ws.dflash_conv_in, B, L.gate_up_nvfp4.codes, L.gate_up_nvfp4.scales,
+                            L.gate_up_nvfp4.row_scales, ws.dflash_mlp_h, s);
+                        k::dflash_mlp_down_nvfp4(ws.dflash_mlp_h, B, L.down_nvfp4.codes,
+                                                 L.down_nvfp4.scales, L.down_nvfp4.row_scales,
+                                                 ws.dflash_sub_out, s);
+                    } else {
+                        k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
+                                      k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                        k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
+                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    }
                     const bool last = (l + 1 == k::kDflashLayers);
                     k::dflash_conv_finish_add_rmsnorm(
                         ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.dflash_x,
@@ -294,8 +325,8 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                         cfg.rms_norm_eps, ws.dflash_n, s);
                 });
             }
-            const bool use_short = rt.options().dflash_use_draft_head && wts.draft_head().codes;
-            const int32_t vocab  = use_short ? wts.draft_head().n : dims::kVocab;
+            const bool use_short = rt.options().dflash_use_draft_head && wts.has_draft_head();
+            const int32_t vocab  = use_short ? wts.draft_head_rows() : dims::kVocab;
             us["26_df_head_x7"] += timer.measure_us(s, [&] {
                 if (use_short) fwd.draft_head(ws.dflash_n, S, ws.logits, s);
                 else fwd.lm_head(ws.dflash_n, S, ws.logits, s);

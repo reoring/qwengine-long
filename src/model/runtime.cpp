@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #include "model/runtime.h"
 
 #include "core/device.h"
@@ -56,6 +57,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wopt.load_mtp_experts = options_.mtp;
         wopt.read_threads     = options_.read_threads;
         weights_              = ModelWeights::load(sf, stream_, wopt);
+        vision_encoder_       = VisionEncoder::try_load(sf, stream_);
 
         if (has_dflash) {
             dflash_weights_ =
@@ -63,11 +65,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
 
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
+            bool use_nvfp4_head = has_dflash && !options_.dense_bf16;
+            if (const char* env = std::getenv("QWENGINE_DFLASH_NVFP4_HEAD")) {
+                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) {
+                    use_nvfp4_head = false;
+                } else if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) {
+                    use_nvfp4_head = !options_.dense_bf16;
+                }
+            }
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
             std::vector<int32_t> vocab;
-            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+            if (!use_nvfp4_head && !ec &&
+                (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
                 vocab.resize(bytes / sizeof(int32_t));
                 std::ifstream in(vocab_path, std::ios::binary);
                 if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
@@ -76,13 +87,19 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             } else {
                 // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
-                // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
-                int32_t draft_vocab_size = kDefaultDraftVocab;
+                // <tool_call>, etc.). NVFP4 draft head packs 65,536 rows in 72.3 MiB (< 96 MiB L2)
+                // while target verification always uses the untouched full 248,320-row FP8 lm_head.
+                int32_t draft_vocab_size = use_nvfp4_head ? 81920 : kDefaultDraftVocab;
                 if (has_dflash) {
                     if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
                         const int v = std::atoi(env);
-                        if (v == 32768 || v == 49152) draft_vocab_size = v;
+                        if (use_nvfp4_head) {
+                            if (v >= 16384 && v <= dims::kVocab && (v % 16) == 0) {
+                                draft_vocab_size = v;
+                            }
+                        } else if (v == 32768 || v == 49152) {
+                            draft_vocab_size = v;
+                        }
                     }
                 }
                 constexpr int32_t kSpecialBase  = 248044;
@@ -94,7 +111,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
-            weights_.build_draft_head(vocab, stream_);
+            if (use_nvfp4_head) {
+                weights_.build_nvfp4_draft_head(vocab, stream_);
+            } else {
+                weights_.build_draft_head(vocab, stream_);
+            }
             if (has_dflash) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
@@ -105,8 +126,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
             }
-            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
-                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+            const double head_mib =
+                use_nvfp4_head
+                    ? double(vocab.size()) * (dims::kHidden / 2 + dims::kHidden / 16 + 4) /
+                          double(1 << 20)
+                    : double(vocab.size()) * dims::kHidden / double(1 << 20);
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB {}){}", vocab.size(),
+                         head_mib, use_nvfp4_head ? "NVFP4 L2-pinned" : "FP8",
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
@@ -135,7 +161,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
         ple_buf_       = MappedHostBuffer(ple_bytes);
         input_staging_ = std::make_unique<PinnedHostBuffer>(
-            sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
+            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 128));
+
+        // Upload the 19.07 GiB FP8 PLE table into GPU VRAM when ample free VRAM exists (e.g. 96 GB PRO 6000).
+        ple_store_->try_upload_to_vram(stream_, options_.read_threads);
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -152,6 +181,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_staging_device();
     ctx.ple_weight_scale = ple_store_->weight_scale();
+    if (ple_store_->is_vram_resident()) {
+        const auto& pp      = ple_store_->params();
+        ctx.ple_vram.table  = ple_store_->vram_table();
+        std::memcpy(ctx.ple_vram.multipliers, pp.multipliers, sizeof(pp.multipliers));
+        std::memcpy(ctx.ple_vram.head_sizes, pp.head_sizes, sizeof(pp.head_sizes));
+        std::memcpy(ctx.ple_vram.head_offsets, pp.head_offsets, sizeof(pp.head_offsets));
+        ctx.ple_vram.eos          = pp.eos;
+        ctx.ple_vram.weight_scale = pp.weight_scale;
+    }
     ctx.dense_bf16       = options_.dense_bf16;
     ctx.fp8_path         = options_.fp8_path;
     ctx.cublas           = cublas_.get();
@@ -187,10 +225,48 @@ void ModelRuntime::reset_sequence() {
     state_->reset(stream_);
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = io::NgramHistory::start(eos);
-    position_  = 0;
-    last_rows_ = 0;
+    history_    = io::NgramHistory::start(eos);
+    position_   = 0;
+    rope_delta_ = 0;
+    last_rows_  = 0;
     reset_dflash_supplement();
+}
+
+EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput> images,
+                                               int32_t min_token_pos) {
+    EncodedVisionBatch out;
+    if (images.empty()) return out;
+    if (!vision_encoder_) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "vision encoder weights (model.visual.*) are not present in this checkpoint");
+    }
+    int64_t total_tokens = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        total_tokens += img.token_count;
+    }
+    if (total_tokens == 0) return out;
+
+    const std::size_t need_bytes =
+        static_cast<std::size_t>(total_tokens) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
+    if (vision_embed_buf_.bytes < need_bytes) {
+        vision_embed_buf_ = DeviceBuffer(need_bytes);
+    }
+    auto* dev_base = static_cast<__nv_bfloat16*>(vision_embed_buf_.p);
+    out.embeds     = dev_base;
+    out.token_positions.reserve(static_cast<std::size_t>(total_tokens));
+
+    int64_t cursor = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
+                                      dev_base + cursor * dims::kVisionOutHidden, stream_);
+        for (int32_t k = 0; k < img.token_count; ++k) {
+            out.token_positions.push_back(img.token_offset + k);
+        }
+        cursor += img.token_count;
+    }
+    return out;
 }
 
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
@@ -256,7 +332,7 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token) {
+                           std::optional<int32_t> next_token, const VisionPrefillInput* vision) {
     if (tokens.empty()) return;
     if (position_ + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
@@ -271,13 +347,16 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision);
         done += std::size_t(T);
+    }
+    if (vision != nullptr) {
+        rope_delta_ = vision->rope_delta;
     }
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, const VisionPrefillInput* vision) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -292,8 +371,12 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
                                cudaMemcpyHostToDevice, stream_));
 
-    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
-    ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+    // Gather FP8 PLE rows from host RAM/mmap unless the full table is VRAM-resident.
+    if (ple_store_->is_vram_resident()) {
+        ple_store_->add_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else {
+        ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+    }
 
     StepIo io;
     io.T             = T;
@@ -301,6 +384,51 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.positions     = w.positions;
     io.pass          = Pass::Prefill;
     io.last_position = p0 + T - 1;
+    io.ple_prev1     = history_.prev1;
+    io.ple_prev2     = history_.prev2;
+
+    if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
+        vision->mrope_w != nullptr) {
+        const int32_t ld       = T + 1;
+        int32_t* mrope_stage   = pos + T;
+        int32_t* dst_t         = mrope_stage;
+        int32_t* dst_h         = mrope_stage + ld;
+        int32_t* dst_w         = mrope_stage + 2 * ld;
+        std::memcpy(dst_t, vision->mrope_t + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_h, vision->mrope_h + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_w, vision->mrope_w + p0, sizeof(int32_t) * std::size_t(T));
+        // Slot T holds the 3D position of the block-start token (p0 / 4) * 4 for cross-chunk blocks.
+        const int32_t blk_start = (p0 / 4) * 4;
+        dst_t[T]                = vision->mrope_t[blk_start];
+        dst_h[T]                = vision->mrope_h[blk_start];
+        dst_w[T]                = vision->mrope_w[blk_start];
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, mrope_stage,
+                                   sizeof(int32_t) * std::size_t(3 * ld), cudaMemcpyHostToDevice,
+                                   stream_));
+        io.mrope_pos = w.mrope_pos;
+        io.mrope_ld  = ld;
+
+        if (vision->total_vision_tokens > 0 && vision->vision_embeds != nullptr &&
+            vision->vision_token_pos != nullptr) {
+            const int32_t* vbegin = vision->vision_token_pos;
+            const int32_t* vend   = vbegin + vision->total_vision_tokens;
+            const int32_t* lo     = std::lower_bound(vbegin, vend, p0);
+            const int32_t* hi     = std::lower_bound(lo, vend, p0 + T);
+            const int32_t vcount  = static_cast<int32_t>(hi - lo);
+            if (vcount > 0) {
+                int32_t* vpos_stage = mrope_stage + 3 * ld;
+                for (int32_t i = 0; i < vcount; ++i) vpos_stage[i] = lo[i] - p0;
+                CUDA_CHECK(cudaMemcpyAsync(w.vision_chunk_pos, vpos_stage,
+                                           sizeof(int32_t) * std::size_t(vcount),
+                                           cudaMemcpyHostToDevice, stream_));
+                const std::ptrdiff_t voff = lo - vbegin;
+                io.vision_embeds =
+                    vision->vision_embeds + std::size_t(voff) * dims::kVisionOutHidden;
+                io.vision_chunk_pos = w.vision_chunk_pos;
+                io.vision_count     = vcount;
+            }
+        }
+    }
 
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
@@ -390,7 +518,8 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
-      << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << (ple_store_->is_vram_resident() ? "PLE vram " : "PLE mmap ")
+      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
@@ -399,6 +528,9 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (vision_encoder_) {
+        o << ", vision " << double(vision_encoder_->vram_bytes()) / kGiB << " GiB";
     }
     return o.str();
 }

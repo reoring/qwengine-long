@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 // PLE kernels for Qwen4-35B-A3B: FP8 E4M3 n-gram row dequantization, the gated value / dilated
 // conv mixer, and the conv-state fold used by speculative rollback.
 #include "kernels/ple/ple.h"
@@ -43,6 +44,56 @@ __launch_bounds__(kDequantThreads) __global__
     const uint2 q           = load_relaxed_sys_u2(src);
     pdl_wait();
 
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        __nv_fp8x2_e4m3 lo, hi;
+        lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
+        hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
+        const float2 a = static_cast<float2>(lo);
+        const float2 b = static_cast<float2>(hi);
+        out[4 * i + 0] = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);
+        out[4 * i + 3] = __float2bfloat16_rn(b.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
+// One CTA per token: 256 threads = 16 heads x 16 threads/head (8 contiguous FP8 bytes/thread = 128 B/head).
+__launch_bounds__(kDequantThreads) __global__
+    void ple_dequant_vram_fp8_kernel(PleVramTable tbl, const std::int32_t* __restrict__ tokens,
+                                     const std::int32_t* __restrict__ history_dev,
+                                     std::int32_t prev1_host, std::int32_t prev2_host,
+                                     __nv_bfloat16* __restrict__ E) {
+    pdl_trigger();
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h   = tid >> 4;   // 0..15
+    const int c   = tid & 15;   // 0..15 -> 8 bytes
+
+    const std::int32_t prev1 = history_dev ? history_dev[0] : prev1_host;
+    const std::int32_t prev2 = history_dev ? history_dev[1] : prev2_host;
+    const std::int32_t x0    = tokens[t];
+    const std::int32_t p1    = (t == 0) ? prev1 : tokens[t - 1];
+    const std::int32_t p2    = (t == 0) ? prev2 : ((t == 1) ? prev1 : tokens[t - 2]);
+    const std::int32_t h1    = p1;
+    const std::int32_t h2    = (p1 == tbl.eos) ? tbl.eos : p2;
+
+    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * tbl.multipliers[0]) ^
+                                (static_cast<std::int64_t>(h1) * tbl.multipliers[1]);
+    const std::int64_t mixed =
+        (h < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * tbl.multipliers[2]));
+    const std::uint64_t row =
+        static_cast<std::uint64_t>(mixed % tbl.head_sizes[h] + tbl.head_offsets[h]);
+
+    const std::uint8_t* src = tbl.table + row * dims::kPleRowBytes + c * 8;
+    const uint2 q           = __ldg(reinterpret_cast<const uint2*>(src));
+    pdl_wait();
+
+    const float scale            = tbl.weight_scale;
     const std::uint32_t words[2] = {q.x, q.y};
     __align__(16) __nv_bfloat16 out[8];
 #pragma unroll
@@ -253,6 +304,19 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
     }
     CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
                           dim3(kDequantThreads), 0, stream, rows, weight_scale, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dequant_vram(const PleVramTable& tbl, const std::int32_t* tokens, std::int32_t T,
+                      const std::int32_t* history_dev, std::int32_t prev1_host,
+                      std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
+    if (T == 0) { return; }
+    if (tbl.table == nullptr || reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument("ple_dequant_vram: null table or misaligned E");
+    }
+    CUDA_CHECK(pdl_launch(ple_dequant_vram_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, tbl, tokens, history_dev, prev1_host,
+                          prev2_host, E));
     CUDA_CHECK(cudaGetLastError());
 }
 

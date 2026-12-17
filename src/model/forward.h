@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Composition of the Qwen4-35B-A3B forward pass: embedding, 40 decoder layers
@@ -7,6 +8,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/ple/ple.h"
 #include "model/dflash_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
@@ -39,12 +41,24 @@ struct RuntimeAblation {
 enum class Pass : uint8_t { Prefill, Decode, Verify };
 
 struct StepIo {
-    int32_t T                = 0;
-    const int32_t* tokens    = nullptr;  // device [T]
-    const int32_t* positions = nullptr;  // device [T], consecutive
-    Pass pass                = Pass::Prefill;
+    int32_t T                  = 0;
+    const int32_t* tokens      = nullptr;  // device [T]
+    const int32_t* positions   = nullptr;  // device [T], consecutive
+    Pass pass                  = Pass::Prefill;
     // Prefill only: host copy of positions[T-1] (sizes the indexer score grid).
-    int32_t last_position    = 0;
+    int32_t last_position      = 0;
+    // VRAM-resident PLE n-gram history: device [prev1, prev2] (for CUDA graphs) or host scalars.
+    const int32_t* ple_history = nullptr;
+    int32_t ple_prev1          = dims::kEosToken;
+    int32_t ple_prev2          = dims::kEosToken;
+    // Optional 3D mRoPE (multimodal prefill) and scalar decode rope_delta (post-vision decode).
+    const int32_t* mrope_pos           = nullptr;  // device [3][mrope_ld]
+    int32_t mrope_ld                   = 0;
+    const int32_t* rope_delta_dev      = nullptr;  // device [1] (decode/verify graphs)
+    // Optional chunk-local vision embeddings scattered into ws.X right after embed_gather.
+    const __nv_bfloat16* vision_embeds = nullptr;  // device [vision_count][2048]
+    const int32_t* vision_chunk_pos    = nullptr;  // device [vision_count] in [0, T)
+    int32_t vision_count               = 0;
 };
 
 struct ForwardContext {
@@ -53,6 +67,7 @@ struct ForwardContext {
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
     float ple_weight_scale               = 1.0f;
+    kernels::PleVramTable ple_vram{};                // non-null table -> GPU-side VRAM PLE gather
     bool dense_bf16                      = false;
     kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;
     kernels::CublasLtContext* cublas     = nullptr;
@@ -127,11 +142,12 @@ private:
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;
-    cudaEvent_t bg_fork_  = nullptr;
-    cudaEvent_t bg_join_  = nullptr;
-    bool bg_pending_      = false;
-    cudaEvent_t aux_fork_ = nullptr;
-    cudaEvent_t aux_join_ = nullptr;
+    cudaEvent_t bg_fork_     = nullptr;
+    cudaEvent_t bg_join_     = nullptr;
+    bool bg_pending_         = false;
+    cudaEvent_t aux_fork_    = nullptr;
+    cudaEvent_t aux_join_    = nullptr;
+    cudaEvent_t router_done_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
 };
 

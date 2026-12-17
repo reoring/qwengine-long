@@ -1,3 +1,4 @@
+# RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 # Modified for qwengine from cinference:src/text/CMakeLists.txt @ 383e5db. See NOTICE.
 # qwengine_unicode: utf8proc-backed helpers shared with the vendored llama-jinja runtime.
 add_library(qwengine_unicode STATIC
@@ -19,9 +20,10 @@ add_library(qwengine_text STATIC
   tool_call_parser.cpp
   output_session.cpp
   prompt_lookup.cpp
+  image_processor.cpp
   frontend.cpp
 )
 qwengine_internal_includes(qwengine_text)
 target_include_directories(qwengine_text PUBLIC
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(qwengine_text PUBLIC qwengine_unicode ninfer_jinja qwengine::json)
+target_link_libraries(qwengine_text PUBLIC qwengine_unicode ninfer_jinja qwengine::json qwengine::httplib ${CMAKE_DL_LIBS})

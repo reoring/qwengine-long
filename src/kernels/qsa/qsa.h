@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // QSA (sparse attention) kernels for the 12 QSA layers and the MTP layer of Qwen3.8-Flash-Next.
@@ -36,7 +37,9 @@ namespace qwengine::kernels {
 //   x_n = bf16(x * rsqrt(mean(x^2) + 1e-6) * mult);  out = bf16(rope(x_n, positions[t])).
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
-                      __nv_bfloat16* k_out, cudaStream_t stream);
+                      __nv_bfloat16* k_out, cudaStream_t stream,
+                      const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
+                      const int32_t* rope_delta_dev = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 2. Paged KV cache (one per QSA layer). Single sequence with an identity page table: token
@@ -91,7 +94,8 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream);
+                                cudaStream_t stream, const int32_t* mrope_pos = nullptr,
+                                int32_t mrope_ld = 0, const int32_t* rope_delta_dev = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -120,7 +124,9 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 // plan's bound of 12 holds. Prefill batches (any T) are always fully committed.
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream);
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
+                     const int32_t* rope_delta_dev = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.

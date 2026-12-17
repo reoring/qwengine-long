@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Small device-side glue for decode/verify steps: round transition after acceptance, selection of
@@ -25,6 +26,9 @@ struct alignas(16) StepInDev {
   int32_t length;                     // committed length (RNG position base)
   uint32_t seq;                       // exchange sequence number
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
+  int32_t ple_history[2];             // [prev1, prev2] for VRAM-resident GPU PLE gather
+  int32_t rope_delta;                 // 3D mRoPE delta for decode after vision (0 for text-only)
+  int32_t pad_[1];                    // keep sizeof(StepInDev) a multiple of 16
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.

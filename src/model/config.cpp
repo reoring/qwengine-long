@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #include "model/config.h"
 
 #include "core/model_dims.h"
@@ -92,7 +93,8 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     expect(get<std::int32_t>(c, "full_attention_interval"), kAttentionInterval,
            "full_attention_interval");
     for (int i = 0; i < kLayers; ++i) {
-        const bool qsa = types[std::size_t(i)] == "full_attention";
+        const bool qsa =
+            types[std::size_t(i)] == "full_attention" || types[std::size_t(i)] == "indexed_attention";
         if (!qsa && types[std::size_t(i)] != "linear_attention") {
             fail("unknown layer type '" + types[std::size_t(i)] + "'");
         }

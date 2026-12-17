@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Fixed dimensions of the Qwen4-35B-A3B (qwen4_moe) text model. qwengine runs
@@ -76,5 +77,32 @@ inline constexpr int32_t kEosToken = 248044;
 // Decode/verify step widths captured as CUDA graphs (anchor + up to 7 drafts = 8 tokens).
 inline constexpr int32_t kMaxStepTokens = 8;
 inline constexpr int32_t kMaxGraphWidth = 8;
+
+// Native Qwen4-VL vision encoder (model.visual.*) and multimodal special tokens.
+inline constexpr int32_t kVisionStartToken    = 248053;
+inline constexpr int32_t kVisionEndToken      = 248054;
+inline constexpr int32_t kImagePadToken       = 248056;
+inline constexpr int32_t kVideoPadToken       = 248057;
+inline constexpr int32_t kVisionDepth         = 27;
+inline constexpr int32_t kVisionHidden        = 1152;
+inline constexpr int32_t kVisionInter         = 4304;
+inline constexpr int32_t kVisionHeads         = 16;
+inline constexpr int32_t kVisionHeadDim       = 72;   // 1152 / 16
+inline constexpr int32_t kVisionQkvRows       = 3 * kVisionHidden;  // 3456
+inline constexpr int32_t kVisionInChannels    = 3;
+inline constexpr int32_t kVisionPatchSize     = 16;
+inline constexpr int32_t kVisionTemporalPatch = 2;
+inline constexpr int32_t kVisionSpatialMerge  = 2;
+inline constexpr int32_t kVisionMergeUnit     = kVisionSpatialMerge * kVisionSpatialMerge;  // 4
+inline constexpr int32_t kVisionPatchDim      =
+    kVisionInChannels * kVisionTemporalPatch * kVisionPatchSize * kVisionPatchSize;  // 1536
+inline constexpr int32_t kVisionPosEmbed      = 2304;  // 48 * 48
+inline constexpr int32_t kVisionGridSide      = 48;
+inline constexpr int32_t kVisionMergerDim     = kVisionHidden * kVisionMergeUnit;  // 4608
+inline constexpr int32_t kVisionOutHidden     = kHidden;  // 2048
+inline constexpr float kVisionLayerNormEps    = 1e-6f;
+inline constexpr float kVisionRopeTheta       = 10000.0f;
+inline constexpr int32_t kVisionMinPixels     = 65536;     // preprocessor_config shortest_edge
+inline constexpr int32_t kVisionMaxPixels     = 16777216;  // preprocessor_config longest_edge
 
 }  // namespace qwengine::dims

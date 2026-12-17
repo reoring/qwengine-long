@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Device-resident weights of Qwen4-35B-A3B loaded directly from a Hugging Face safetensors
@@ -28,6 +29,13 @@ struct Fp8Weight {
     const std::uint8_t* codes   = nullptr;
     const __nv_bfloat16* scales = nullptr;
     const __nv_bfloat16* bf16   = nullptr;
+    std::int32_t n = 0, k = 0;
+};
+
+struct Nvfp4DraftHead {
+    const std::uint8_t* codes  = nullptr;  // [n][k/2] E2M1 packed nibbles
+    const std::uint8_t* scales = nullptr;  // [n][k/16] E4M3 group-16 scales
+    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
     std::int32_t n = 0, k = 0;
 };
 
@@ -152,7 +160,17 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
 
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
+    void build_nvfp4_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
+    [[nodiscard]] const Nvfp4DraftHead& nvfp4_draft_head() const noexcept {
+        return nvfp4_draft_head_;
+    }
+    [[nodiscard]] bool has_draft_head() const noexcept {
+        return draft_head_.codes != nullptr || nvfp4_draft_head_.codes != nullptr;
+    }
+    [[nodiscard]] std::int32_t draft_head_rows() const noexcept {
+        return nvfp4_draft_head_.codes ? nvfp4_draft_head_.n : draft_head_.n;
+    }
     [[nodiscard]] const std::int32_t* draft_vocab() const noexcept { return draft_vocab_; }
 
     [[nodiscard]] std::uint64_t dense_vram_bytes() const noexcept {
@@ -179,6 +197,7 @@ private:
     EmbeddingTable embedding_;
     DeviceBuffer draft_;
     Fp8Weight draft_head_;
+    Nvfp4DraftHead nvfp4_draft_head_;
     const std::int32_t* draft_vocab_ = nullptr;
     WeightsLoadStats stats_;
 };

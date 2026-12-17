@@ -1,5 +1,13 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #include "io/ple_store.h"
 
+#include "core/device.h"
+#include "core/host_memory.h"
+
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -128,6 +136,59 @@ PleStore::~PleStore() {
     for (const auto& m : mappings_) {
         if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
     }
+}
+
+bool PleStore::try_upload_to_vram(cudaStream_t stream, int /*read_threads*/,
+                                  std::size_t min_free_bytes) {
+    if (vram_table_.p != nullptr) return true;
+    if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) return false;
+    }
+    const std::size_t total_bytes = static_cast<std::size_t>(table_bytes());
+    std::size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) return false;
+    if (free_mem < total_bytes + min_free_bytes) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        vram_table_ = DeviceBuffer(total_bytes);
+    } catch (...) {
+        vram_table_ = DeviceBuffer{};
+        return false;
+    }
+
+    const std::size_t shard_bytes = static_cast<std::size_t>(params_.shard_rows) * kNgramRowBytes;
+    PinnedHostBuffer stage[2] = {PinnedHostBuffer(shard_bytes), PinnedHostBuffer(shard_bytes)};
+    cudaEvent_t done[2]       = {nullptr, nullptr};
+    CUDA_CHECK(cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming));
+
+    auto* dst_base = static_cast<std::uint8_t*>(vram_table_.p);
+    for (int s = 0; s < kNgramShards; ++s) {
+        const int slot = s & 1;
+        if (s >= 2) CUDA_CHECK(cudaEventSynchronize(done[slot]));
+        std::memcpy(stage[slot].data(), shard_base_[static_cast<std::size_t>(s)], shard_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(s) * shard_bytes,
+                                   stage[slot].data(), shard_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(done[slot], stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaEventDestroy(done[0]);
+    cudaEventDestroy(done[1]);
+
+    // Release host mmap mappings now that the full table is VRAM-resident.
+    for (const auto& m : mappings_) {
+        if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
+    }
+    mappings_.clear();
+    shard_base_.clear();
+
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("PLE table uploaded to VRAM ({:.2f} GiB in {:.2f}s, {:.1f} GB/s)",
+                 double(total_bytes) / double(1ull << 30), secs,
+                 secs > 0.0 ? double(total_bytes) / 1e9 / secs : 0.0);
+    return true;
 }
 
 void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,

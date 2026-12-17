@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // Activation buffers and kernel scratch for one forward invocation of up to `max_tokens` tokens
@@ -27,9 +28,11 @@ struct Workspace {
   WorkspaceOptions options;
 
   // Inputs (device).
-  int32_t* tokens = nullptr;     // [max_tokens + 1], next prompt token for MTP
-  int32_t* positions = nullptr;  // [max_tokens]
-  uint32_t* seq = nullptr;       // [1]
+  int32_t* tokens = nullptr;            // [max_tokens + 1], next prompt token for MTP
+  int32_t* positions = nullptr;         // [max_tokens]
+  int32_t* mrope_pos = nullptr;         // [3 * (max_tokens + 4)], 3D mRoPE positions for vision prefill
+  int32_t* vision_chunk_pos = nullptr;  // [max_tokens], local chunk indices of image tokens
+  uint32_t* seq = nullptr;              // [1]
 
   // Residual streams and GR.
   float* X = nullptr;            // [T][4][2560]

@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 #pragma once
 
 // RAM/mmap-backed Per-Layer N-gram Embedding (PLE) row store for Qwen4-35B-A3B.
@@ -15,8 +16,11 @@
 //   row[h] = mixed2 % size[h] + offset[h]   for heads 0..7   (bigrams)
 //   row[h] = mixed3 % size[h] + offset[h]   for heads 8..15  (trigrams)
 
+#include "core/arena.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
+
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +70,16 @@ public:
         return params_.total_rows * kNgramRowBytes;
     }
     [[nodiscard]] std::uint64_t lookups() const noexcept { return lookups_; }
+    void add_lookups(std::uint64_t n) noexcept { lookups_ += n; }
+
+    // Attempts to upload the full contiguous FP8 PLE table into GPU VRAM if sufficient free VRAM
+    // exists (keeping at least `min_free_bytes` headroom). Releases host mmap mappings on success.
+    bool try_upload_to_vram(cudaStream_t stream, int read_threads = 8,
+                            std::size_t min_free_bytes = (6ull << 30));
+    [[nodiscard]] bool is_vram_resident() const noexcept { return vram_table_.p != nullptr; }
+    [[nodiscard]] const std::uint8_t* vram_table() const noexcept {
+        return static_cast<const std::uint8_t*>(vram_table_.p);
+    }
 
     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
@@ -80,6 +94,7 @@ private:
     PleParams params_{};
     std::vector<MappedFile> mappings_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
+    DeviceBuffer vram_table_;
     std::uint64_t lookups_ = 0;
 };
 

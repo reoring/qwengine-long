@@ -1,3 +1,4 @@
+// RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
 // Modified for qwengine from cinference:src/serve/request.h @ 383e5db. See NOTICE.
 // qwengine changes: text-only content, no cache boundaries, media sources or continuation mode.
 #pragma once
@@ -44,7 +45,9 @@ struct RequestLimits {
 };
 
 struct ContentPart {
+    bool is_image = false;
     std::string text;
+    std::string image_url;
     std::string type_raw; // original wire "type" string for diagnostics
 };
 
