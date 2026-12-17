@@ -1,10 +1,18 @@
 # qwengine-long
 
-A long-context CUDA fork of [qwengine](https://github.com/satellitedown/qwengine) for **Qwen4-35B-A3B on one RTX PRO 6000 Blackwell 96 GB**. It speeds up sparse attention block selection without reducing the 1,048,576-token context, pruning experts, or lowering KV precision.
+![Median decode speed across six input lengths, from 8K to 1M. At 1M, qwengine-long reaches 963 tokens/s versus 611 for Turbo, a 57.7% gain.](benchmarks/media/context-scaling.gif)
 
-On the included Python-generation workload, median decode at 1,048,064 input tokens went from **611 to 963 tokens/s (+57.7%)**. All 18 generated text hashes matched the [Turbo baseline](https://github.com/reoring/qwengine-long/tree/turbo-baseline). This is a comparison with a pinned build, not with current upstream `main`.
+**963 tokens/s at 1M context on one RTX PRO 6000 Blackwell 96 GB.** This CUDA fork of [qwengine](https://github.com/satellitedown/qwengine) speeds up sparse attention block selection for Qwen4-35B-A3B without pruning experts or lowering KV precision.
 
-## Results
+## Python generation at 1× speed
+
+![Real-time replay of Qwen4 generating an async TTL cache and tests: 2,659 output tokens in 2.34 seconds after the first token.](benchmarks/media/python-stream.gif)
+
+A separate run of the [32K prompt](benchmarks/context.py) with a 4,096-token output limit. The replay follows the arrival times of 467 streamed text chunks, starting at the first token **after 1.90 s of initial latency**. The server measured **1,139 tokens/s** over the full decode. The pause between loops is for readability.
+
+## Context scaling
+
+We compared against the pinned [Turbo baseline](https://github.com/reoring/qwengine-long/tree/turbo-baseline), not current upstream `main`. **All 18 output hashes matched.**
 
 | Input tokens | Turbo tok/s | Long tok/s | Change | First token, uncached (Turbo → Long) |
 | ---: | ---: | ---: | ---: | ---: |
