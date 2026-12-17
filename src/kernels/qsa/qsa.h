@@ -1,4 +1,5 @@
 // RTX PRO 6000 Turbo changes by SSHdotCodes (Apache-2.0); see NOTICE.
+// qwengine-long: updated the exact selection and scratch-space contract.
 #pragma once
 
 // QSA (sparse attention) kernels for the 12 QSA layers and the MTP layer of Qwen3.8-Flash-Next.
@@ -138,10 +139,9 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
 // counts = nb. The attention kernel recognizes the dense case from positions alone.
 // `max_blocks` is a host bound >= nb of every query in the call (decode graphs: capacity / 4;
 // prefill: (last position + 1) / 4); it sizes the grid and the scores workspace row stride.
-// Queries are processed 256 at a time through an FP32 scores workspace [min(T,256)][max_blocks
-// rounded up to 4]. Selection is exact: a sampled threshold compacts ~1-2K candidates per query,
-// with a full radix-select fallback (taken when sampling misjudges the threshold, or always when
-// nb > 65536, i.e. contexts above 256K).
+// The FP32 score workspace holds at least min(T,256) rows, max_blocks rounded up to 4.
+// Selection is exact: compact candidates, resolve ties by block id, then emit in 65536-block
+// windows. If the sampled threshold admits too few or too many, select from the full row.
 size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,

@@ -1,3 +1,11 @@
+qwengine-long
+Long-context modifications by reoring, Apache License 2.0.
+Based on satellitedown/qwengine at 29f025d7979e5d34be6633a7d46e139c4736cc11
+with the Turbo patch credited below. The QSA indexer incorporates changes from
+satellitedown/qwengine at 40c0f48d412d5ba582bab9be8947e54bb14d8a61.
+This fork retains Turbo score rounding, adapts the score grid and sampling to long
+contexts, and adds parallel candidate compaction and selection tests.
+
 qwengine
 A C++/CUDA inference engine for Qwen4-35B-A3B on one RTX 5090 (Blackwell sm_120a).
 

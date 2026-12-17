@@ -1,3 +1,4 @@
+# qwengine-long: added the qsa_long CUDA regression test.
 add_executable(test_nvfp4_moe test_nvfp4_moe.cu)
 qwengine_internal_includes(test_nvfp4_moe)
 target_link_libraries(test_nvfp4_moe PRIVATE
@@ -34,3 +35,8 @@ target_link_libraries(test_dflash2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
+
+add_executable(test_qsa_long test_qsa_long.cu)
+qwengine_internal_includes(test_qsa_long)
+target_link_libraries(test_qsa_long PRIVATE qwengine_kernels_qsa qwengine_core CUDA::cudart)
+add_test(NAME qsa_long COMMAND test_qsa_long)

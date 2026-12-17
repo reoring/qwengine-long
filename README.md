@@ -1,145 +1,102 @@
-# qwengine
+# qwengine-long
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B** ([`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated), built on Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4); companion imatrix GGUFs at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)) on a single **NVIDIA RTX 5090** (Blackwell `sm_120a`, 32 GB VRAM) and system RAM.
+A long-context CUDA fork of [qwengine](https://github.com/satellitedown/qwengine) for **Qwen4-35B-A3B on one RTX PRO 6000 Blackwell 96 GB**. It speeds up sparse attention block selection without reducing the 1,048,576-token context, pruning experts, or lowering KV precision.
 
-Loads Hugging Face safetensors checkpoints directly with zero offline pack conversion, keeps all 40 layers of NVFP4 routed experts + FP8-row dense weights + optional **DFlash2** block-diffusion drafter (or built-in MTP draft layer) in VRAM (~21 GiB), and serves the 20.5 GB FP8-E4M3 per-layer n-gram embedding (PLE) table directly from `mmap`'d host RAM.
+On the included Python-generation workload, median decode at 1,048,064 input tokens went from **611 to 963 tokens/s (+57.7%)**. All 18 generated text hashes matched the [Turbo baseline](https://github.com/reoring/qwengine-long/tree/turbo-baseline). This is a comparison with a pinned build, not with current upstream `main`.
 
-## Highlights
+## Results
 
-- **Direct Hugging Face safetensors loading**: ~4.0 s cold load from `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (no repack step), keeping `embed_tokens` in VRAM when `>= 4 GiB` headroom is available.
-- **Native DFlash2 block-diffusion speculative decoding (`--dflash-dir`)**: 5-layer parallel 7-token drafter (`block_size = 8`) with 10 MiB sliding-window KV ring (`window = 2048`), dynamic 2-tap grouped convolutions, B=8 shared-KV split-K attention, Tensor Core SwiGLU MLP, lazy rank-256 candidate selector, and an L2-resident 32K draft head + per-sequence 512-token supplement (default on; opt out with `--dflash-full-head`). Replaces MTP when enabled, using **0.44 GiB less VRAM** at 256K context (`23.85 GiB` total).
-- **100% GPU-resident NVFP4 MoE**: All 40 layers × 256 routed experts (top-8 softmax routing, `H=2048`, `I=512`) stay in VRAM (`16.88 GiB`), decoded with native Blackwell `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` and double-buffered `T=1..8` expert deduplication.
-- **FP8-row dense weights & L2-resident draft head**: Dense linear projections quantized BF16 → FP8-E4M3 row-scaled on GPU at startup (`2.20 GiB` VRAM; `--dense bf16` validation mode available), plus a 32,768-row (64 MiB) L2-resident draft head.
-- **RAM/mmap FP8 PLE n-gram table**: 128-shard `160M × 128` FP8-E4M3 table (`19.07 GiB`) `mmap`'d directly from the safetensors shards and gathered into pinned device-mapped staging (`2 KiB/token`).
-- **Full 256K context in 32 GB VRAM**: `23.85 GiB` total VRAM at `--ctx 262144 --prefill-chunk 4096 --kv k8v8 --spec auto --dflash-dir ...` (`22.48 GiB` at 128K with MTP).
-- **CUDA-graphed decode & verify (`T = 1..8`)**: Cost-model speculation over DFlash2 (7 drafts) / MTP (up to 3 drafts) and prompt lookup (up to 7 drafts), with 100% bit-exact greedy parity and zero-overhead warp-bitonic top-20 exact speculative sampling.
-- **OpenAI-compatible HTTP server (`qwengine-serve`)**: Streaming `/v1/chat/completions`, `/v1/models`, `/health`, reasoning splitting (`xhigh` / `high` / `low` / `off`), thinking-budget control, XML tool-call parsing, and multi-turn KV/state prefix snapshots.
+| Input tokens | Turbo tok/s | Long tok/s | Change | First token, uncached (Turbo → Long) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 1,160 | 1,172 | +1.1% | 0.48 → 0.47 s |
+| 32,768 | 1,207 | 1,217 | +0.8% | 1.93 → 1.98 s |
+| 131,072 | 1,120 | 1,161 | +3.7% | 7.89 → 7.76 s |
+| 262,144 | 914 | 1,069 | +17.0% | 16.39 → 15.93 s |
+| 524,288 | 786 | 1,033 | +31.5% | 36.16 → 33.54 s |
+| 1,048,064 | 611 | 963 | +57.7% | 87.84 → 73.83 s |
 
-## Measured Performance (RTX 5090)
+One stream, greedy decoding, thinking off, 512 generated tokens. Each length uses synthetic event records and the same Japanese instruction to implement a Python async TTL/LRU cache. We ran one cold prompt and two immediate repeats per length, after a discarded 4K warmup. Decode is the median of the three server-reported `predicted_per_second` values (511 intervals, excludes prefill). The first-token column is **one cold measurement** per length, not the median. At 1M the input leaves exactly 512 tokens for output. Repeats reused 1,044,480 tokens there.
 
-Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+[Baseline CSV](benchmarks/results/turbo.csv) · [Optimized CSV](benchmarks/results/long.csv) · [CUDA microbenchmark](benchmarks/results/kernel-us.csv)
 
-| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` / `dflash` (DFlash2) | DFlash2 Acceptance |
-|---|---:|---:|---:|---|
-| `coding-turn1` (greedy) | 395.8 tok/s | 765.8 tok/s | **1,144.6 tok/s** (`auto`) | 4.57 a/r (`5.57 tok/rd`) |
-| `coding-turn2` (greedy) | 402.4 tok/s | 624.8 tok/s | **694.7 tok/s** (`auto`) | 2.46 a/r (`3.46 tok/rd`) |
-| `coding-turn1` (`--sample`) | 330.2 tok/s | — | **882.2 tok/s** (`dflash`, peak 1,032) | 3.34 a/r (`4.34 tok/rd`) |
-| `coding-turn2` (`--sample`) | 353.6 tok/s | — | **590.9 tok/s** (`dflash`) | 1.96 a/r (`2.96 tok/rd`) |
-| `pp1024+tg256` | 402.4 tok/s | 661.3 tok/s | **1,174.3 tok/s** (`auto`, 11,781 pp) | 5.21 DF / 5.28 lkp |
-| `pp4096+tg256` | 381.3 tok/s | 655.5 tok/s | **1,274.4 tok/s** (`auto`, 13,650 pp) | 5.43 DF / 6.54 lkp |
-| `pp16384+tg256` | — | 1,453.0 tok/s | **1,434.2 tok/s** (`auto`, 13,321 pp) | 6.76 lkp |
-| `pp32768+tg256` | 364.6 tok/s | 1,346.0 tok/s | **1,448.7 tok/s** (`auto`, 13,179 pp) | 7.00 lkp |
+The baseline and optimized runs were sequential, not randomized. Speculative decoding depends on the generated text. These results do not establish general chat speed, full-context recall, or quality equivalence on other tasks. Output hashes cover generated text, not logits.
 
-- CUDA-graph step latency (`qwengine-profile`): **3,080 us** (`T=1`), **3,697 us** (`T=4 verify+DFlash2`), **4,543 us** (`T=8 verify+DFlash2`, down from `5,276 us` initial integration).
-- Cold startup time: **4.1–4.3 s** (including `0.14 s` DFlash2 load from page cache / NVMe).
-- VRAM usage (DFlash2): **21.19–21.45 GiB** at 8K–33K ctx, **23.85 GiB** at 256K ctx (`k8v8`, `prefill-chunk 4096`, VRAM-resident `embed_tokens`).
+## What changed
 
-## Quick Install (RTX 5090, Linux x86_64)
+The QSA indexer scores one block per four input tokens and selects up to 512 blocks. The baseline's 65,536-block bitmap forced a full radix selection above 256K tokens. This fork backports [upstream indexer work](https://github.com/satellitedown/qwengine/blob/40c0f48d412d5ba582bab9be8947e54bb14d8a61/src/kernels/qsa/indexer.cu) including windowed emission and the small-query verification kernel.
 
-No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
+- Stripe live score tiles across the GPU even when a CUDA graph was captured for a much larger context.
+- Increase the threshold sample for long rows and parallelize candidate collection across SMs for decode and verification. Reuse spare prefill workspace rather than reserving a new buffer.
+- Preserve Turbo's FP32 division before tie-breaking, order ties by lower block ID, and use exact full-row selection if the candidate set is too small or overflows. The attention reduction order is unchanged.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
+In an isolated CUDA-event test (eight verification queries, synthetic BF16 inputs, median of five batches), scoring plus selection at 1,048,064 tokens took 363.26 µs before and 74.80 µs after. This measures one indexer call, not an entire model step. The checked-in CUDA test compares block IDs with a CPU reference, including ties, window boundaries and a minimal workspace.
+
+## Build
+
+Tested on Linux, RTX PRO 6000 Blackwell Workstation Edition (188 SMs), driver 620.73.04, CUDA 13.5, GCC 16.2, CMake 4.4. Requires CMake 3.28+, C++20, CUDA with `sm_120a` support, and Python 3.10+ for the benchmark. The launch profile used about **53.5 GiB VRAM**. It is not a 32 GB RTX 5090 profile.
+
+```sh
+git clone https://github.com/reoring/qwengine-long.git
+cd qwengine-long
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQWENGINE_BUILD_TESTS=ON
+cmake --build build -j 6 --target qwengine-serve test_qsa_long
+ctest --test-dir build -R '^qsa_long$' --output-on-failure
 ```
 
-In the menu:
-1. Choose **1** to install software, build `qwengine`, and download the model (set `QWENGINE_MODEL_DIR=/path/to/existing` beforehand to reuse an existing download).
-2. Choose **5** to install the `qwengine` CLI (`~/.local/bin/qwengine`), then manage the server with:
-   ```bash
-   qwengine start    # starts systemd user unit on http://127.0.0.1:8004/v1 (256K ctx)
-   qwengine status   # /health, /v1/models, GPU memory
-   qwengine logs -f  # follow server logs
-   qwengine stop     # stop and release VRAM
-   qwengine update   # pull updates, rebuild, and check model revision
-   ```
+Use these source-build instructions rather than the upstream `get.sh` or `setup.sh`, which target a different distribution and model.
 
-## Requirements
+## Weights and local serving
 
-- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090, >= 32 GB VRAM, driver >= 580)
-- >= 32 GB system RAM (64 GB recommended so the 20.5 GB PLE table stays hot in the Linux page cache)
-- Linux x86_64, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.4)
+Weights are not included. The tested [W4A8](https://huggingface.co/ProCreations/Qwen4-35B-A3B-NVFP4-W4A8) and [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) revisions require about 48 GB of downloads. With the Hugging Face `hf` CLI installed:
 
-## Manual Build (Developers)
-
-```bash
-cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
+```sh
+hf download ProCreations/Qwen4-35B-A3B-NVFP4-W4A8 \
+  --revision 46080b0aa249db3ae9d78f2a16626a2e06db943f --exclude '*.py' --local-dir models/w4a8
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 --local-dir models/dflash2
+(cd models && sha256sum -c ../benchmarks/weights.sha256)
+./scripts/serve-long.sh
 ```
 
-To build and run the unit & GPU kernel tests:
+Alternatively, set `MODEL_DIR` and `DFLASH_DIR` to existing local checkpoint directories. The launcher binds to loopback without authentication, with K8V8 KV, FP8 dense weights, GPU-resident PLE, DFlash2 and a 4,096-token prefill chunk. Wait for `/health` to respond before sending requests. In another terminal:
 
-```bash
-cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build build -j
-ctest --preset dev --output-on-failure
+```sh
+curl -fsS http://127.0.0.1:30067/health
+curl -fsS http://127.0.0.1:30067/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b-qwengine","messages":[{"role":"user","content":"What is 17 times 23?"}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":64}'
 ```
 
-## Download Checkpoint
+## Reproduce the comparison
 
-```bash
-# Abliterated NVFP4 checkpoint (built on Integral Inference's original NVFP4 quant, KL divergence < 0.03 vs base)
-hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
+```sh
+# Summarize the saved results offline. No GPU or third-party Python packages required.
+python3 benchmarks/context.py
+
+# Quick live run against the local server; output paths must be new.
+python3 benchmarks/context.py --targets 8192 --run benchmarks/local/quick.csv
 ```
 
-You can also run the original non-abliterated Hessian-calibrated NVFP4 quantization by **Integral Inference** directly: [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+For a paired run, build the tagged baseline in a separate worktree. Stop any running server before launching the next one. Run the benchmark from this checkout in a second terminal with the GPU otherwise idle.
 
-Companion imatrix GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0` + `mmproj`) for llama.cpp / Ollama / LM Studio are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
+```sh
+git worktree add --detach ../qwengine-turbo-base turbo-baseline
+cmake -S ../qwengine-turbo-base -B ../qwengine-turbo-base/build -DCMAKE_BUILD_TYPE=Release
+cmake --build ../qwengine-turbo-base/build -j 6 --target qwengine-serve
+QWENGINE_BIN=../qwengine-turbo-base/build/apps/qwengine-serve ./scripts/serve-long.sh
+# Second terminal:
+python3 benchmarks/context.py --run benchmarks/local/base.csv
 
-## Usage
-
-### CLI (`qwengine`)
-
-```bash
-./build/apps/qwengine \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --prompt "Explain how Gated DeltaNet differs from softmax attention." \
-  --reasoning-effort low \
-  --max-new 512 \
-  --stats
+# Stop the baseline, then start the optimized server:
+./scripts/serve-long.sh
+# Second terminal:
+python3 benchmarks/context.py --baseline benchmarks/local/base.csv --run benchmarks/local/long.csv
 ```
 
-Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwen4 reasoning efforts: `xhigh`, `high` (default), `low`, `off`.
+The script exits nonzero on output hash or cached-token count mismatches. Different hardware or toolchains may produce different outputs from the published reference; compare both builds on your own system. Use `--compare FILE` instead of `--run FILE` to read an existing run.
 
-### OpenAI-Compatible Server (`qwengine-serve`)
+## Provenance and license
 
-```bash
-./build/apps/qwengine-serve \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --host 127.0.0.1 \
-  --port 8004 \
-  --ctx 262144
-```
+The baseline is [satellitedown/qwengine at 29f025d](https://github.com/satellitedown/qwengine/tree/29f025d7979e5d34be6633a7d46e139c4736cc11) with [SSHdotCodes' PRO 6000 Turbo patch](https://github.com/SSHdotCodes/qwen4-35b-a3b-pro6000/blob/ab8028491672c910465941caa90b29a7d4072f6e/patches/qwengine-pro6000-turbo.patch) and attribution notices. [Compare the long-context changes](https://github.com/reoring/qwengine-long/compare/turbo-baseline...main).
 
-Exposes:
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/chat/completions` (streaming SSE, `reasoning_effort`, `enable_thinking`, `tools`, `timings_per_token`)
-
-### Benchmark (`qwengine-bench`)
-
-```bash
-# Two-turn coding chat with DFlash2
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 --coding-chat -r 3 --spec auto
-
-# Prompt-processing + token-generation sweep
-./build/apps/qwengine-bench --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/qwen4-dflash2 -p 1024,4096,16384,32768 -n 256 -r 3 --spec auto
-```
-
-## Architecture Notes (`Qwen4-35B-A3B`)
-
-- `hidden_size = 2048`, `hc_count = 4` gated-residual streams (`stream_hidden = 8192`, `gr_lowrank = 256`), `vocab_size = 248320`
-- 40 decoder layers: 30 Gated DeltaNet layers (`16` QK heads, `32` V heads, `head_dim = 128`, `conv_kernel = 4`) interleaved 3:1 with 10 Qwen Sparse Attention (QSA) layers (`16` Q heads, `2` KV heads, `head_dim = 256`, `rotary_dim = 64`, 4-head block-4 indexer with top-512 blocks)
-- MoE in every layer: 256 NVFP4 routed experts (`top_k = 8`, `inter = 512`, softmax renormalized) + BF16→FP8 shared expert (`inter = 512`) with sigmoid gate
-- PLE n-gram injection at layer 1 (`16` heads = 8 bigram + 8 trigram × `128` FP8-E4M3, single `weight_scale`, dilated depthwise conv `[t-9, t-6, t-3, t]`)
-- 1-layer QSA + MoE MTP head (default when `--dflash-dir` is omitted), or optional 5-layer DFlash2 block-diffusion drafter (`block_size = 8`, `sliding_window = 2048`, target taps at `attn_gr` mix of layers `[20, 24, 28, 32, 36]`, rank-256 candidate selector)
-
-## Credits
-
-- **Original NVFP4 Quantization**: [Integral Inference](https://huggingface.co/Integral-Inference) for the Hessian-calibrated [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4) quantization that [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) is built on.
-- **Base Model**: [Qwen](https://huggingface.co/Qwen) for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
-
-## License
-
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution and third-party notices. Model weights and the drafter are governed by their respective licenses.

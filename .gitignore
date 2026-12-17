@@ -4,6 +4,12 @@
 /.venv
 /.cuda-toolkit
 /models
+*.safetensors
+*.gguf
+/.cache/
+.env
+.env.*
+/benchmarks/local/
 /.run
 /tools/.venv/
 __pycache__/
