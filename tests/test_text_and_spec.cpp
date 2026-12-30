@@ -64,14 +64,16 @@ void test_dflash_recovery() {
     SpeculationController ctrl(SpeculationMode::Auto, block);
 
     // A low-acceptance stretch should fall back to plain decode, not force DFlash forever.
-    int plain = 0;
+    int plain = 0, available = block;
     for (int i = 0; i < 4 * limit; ++i) {
-        auto d = ctrl.decide(block, 0, 0);
+        auto d = ctrl.decide(available, 0, 0);
+        require(d.k <= available, "cannot verify a skipped proposal");
+        available = d.skip_dflash ? 0 : block;
         if (d.source == SpecSource::None) {
-            ++plain;
+            if (d.skip_dflash) ++plain;
             ctrl.record_plain_round();
         } else {
-            require(d.source == SpecSource::Mtp && d.k == block, "only full DFlash blocks");
+            require(d.source == SpecSource::Mtp && d.k > 0, "expected DFlash verification");
             ctrl.record_mtp_outcome(d.k, 0);
         }
     }
@@ -93,15 +95,80 @@ void test_dflash_recovery() {
             ctrl.record_plain_round();
             continue;
         }
-        require(d.source == SpecSource::Mtp && d.k == block, "full DFlash recovery");
-        if (!d.probe) {
+        require(d.source == SpecSource::Mtp && d.k > 0, "DFlash recovery");
+        if (!d.probe && d.k == block) {
             require(first_probe >= 0 && first_probe < limit, "bounded DFlash retry");
             return;
         }
-        if (first_probe < 0) first_probe = i;
+        if (d.probe && first_probe < 0) first_probe = i;
         ctrl.record_mtp_outcome(d.k, d.k);
     }
     require(false, "DFlash did not recover from plain decode");
+}
+
+void test_dflash_widths() {
+    using namespace qwengine::engine;
+    constexpr int block = SpeculationController::kMaxDflashDrafts;
+    SpeculationController ctrl(SpeculationMode::Auto, block);
+    // Only the first two positions are reliable. Model a steep cost per extra token.
+    int short_rounds = 0;
+    for (int i = 0; i < 160; ++i) {
+        auto d = ctrl.decide(block, 0, 0);
+        require(d.k >= 2, "two certain drafts must remain profitable");
+        ctrl.record_step(d.width(), 0.003 + 0.00025 * d.width(), 0);
+        ctrl.record_mtp_outcome(d.k, 2);
+        if (i >= 96 && d.k == 2) ++short_rounds;
+    }
+    require(short_rounds >= 60, "narrow to the reliably accepted prefix");
+
+    // A new sequence may have different acceptance; retain the timing model.
+    const auto measured = ctrl.steps_measured(3);
+    ctrl.begin_request();
+    require(measured > 0 && ctrl.steps_measured(3) == measured, "keep calibrated step costs");
+    const auto fresh = ctrl.decide(block, 0, 0);
+    require(fresh.k > 2 && !fresh.probe, "do not inherit a short prefix from the last request");
+    for (int i = 0; i < 32; ++i) {
+        const auto d = ctrl.decide(block, 0, 0);
+        ctrl.record_mtp_outcome(d.k, d.k);
+    }
+    require(ctrl.decide(block, 0, 0).k == block, "predictable run widens to full block");
+    for (int k = block; k >= 0; --k) {
+        require(ctrl.decide(k, 0, 0).k <= k, "respect remaining context and output budget");
+    }
+
+    // Identical acceptance history, different marginal cost of verification.
+    SpeculationController cheap(SpeculationMode::Auto, block);
+    SpeculationController costly(SpeculationMode::Auto, block);
+    for (int i = 0; i < 128; ++i) {
+        const int t = i % 2 ? 8 : 3;
+        cheap.record_step(t, 0.003 + 0.00004 * t, 0);
+        costly.record_step(t, 0.003 + 0.0006 * t, 0);
+    }
+    require(cheap.decide(block, 0, 0).k > costly.decide(block, 0, 0).k,
+            "expensive verification should narrow the same proposal");
+
+    // A user cap below the MTP limit must still use DFlash pause/re-arm semantics.
+    SpeculationController capped(SpeculationMode::Auto, 2, 7, true);
+    int available = 2;
+    bool paused = false, retried = false;
+    for (int i = 0; i < 240; ++i) {
+        auto d = capped.decide(available, 0, 0);
+        require(d.k <= available && d.k <= 2, "cap and proposal availability");
+        if (d.skip_dflash) paused = true;
+        if (paused && d.probe) retried = true;
+        available = d.skip_dflash ? 0 : 2;
+        if (d.k) capped.record_mtp_outcome(d.k, 0);
+        else capped.record_plain_round();
+    }
+    require(paused && retried, "resume after suppressing next proposal");
+
+    SpeculationController pinned(SpeculationMode::DFlash, block);
+    for (int i = 0; i < 160; ++i) {
+        auto d = pinned.decide(block, block, 1.0f);
+        require(d.k == block && d.source == SpecSource::Mtp && !d.probe && !d.skip_dflash,
+                "pinned DFlash must ignore acceptance and lookup");
+        pinned.record_mtp_outcome(block, 0);
+    }
 }
 
 void test_qwen4_frontend_if_present() {
@@ -163,6 +230,7 @@ int main() {
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_dflash_recovery();
+    test_dflash_widths();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

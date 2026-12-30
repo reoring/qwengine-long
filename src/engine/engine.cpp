@@ -340,7 +340,7 @@ void Engine::Impl::start_runtime() {
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
     controller_ = std::make_unique<engine::SpeculationController>(
-        to_mode(options.speculative.backend), max_mtp, max_look);
+        to_mode(options.speculative.backend), max_mtp, max_look, dflash);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots, rt_->snapshot_bytes(),
                                                        options.gpu_snapshots);
 
@@ -677,14 +677,16 @@ void Engine::Impl::process(RequestState& rq) {
         const bool lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                                     options.speculative.backend == SpeculativeBackend::Lookup;
         result.speculative.accepted_per_position.assign(kMaxPositionStats, 0);
+        controller_->begin_request();
         const auto t_decode = Clock::now();
         struct {
             int width      = 0;
             double seconds = 0.0;
+            bool skipped_dflash = false;
         } timed;
         const auto record_timed = [&] {
             if (timed.width > 0) {
-                controller_->record_step(timed.width, timed.seconds, 0.0);
+                controller_->record_step(timed.width, timed.seconds, 0.0, timed.skipped_dflash);
             }
             timed.width = 0;
         };
@@ -746,12 +748,12 @@ void Engine::Impl::process(RequestState& rq) {
                 drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
             }
 
-            const model::StepResult r =
-                runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
+            const model::StepResult r = runner_->step(
+                anchor, drafts, choice.source == engine::SpecSource::Mtp, choice.skip_dflash);
             const int width = 1 + choice.k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
-            timed = {width, r.seconds};
+            timed = {width, r.seconds, choice.skip_dflash};
             if (look_n > 0) lookup_.observe(r.tokens());
             ++result.speculative.rounds;
             switch (choice.source) {

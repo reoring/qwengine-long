@@ -81,7 +81,9 @@ curl -fsS http://127.0.0.1:30067/v1/chat/completions \
 QWENGINE_DFLASH_DRAFT_TEMP_SCALE=0.70 ./scripts/serve-long.sh --ctx 524288 --dflash-full-head
 ```
 
-This scales the draft temperature, not the target model's sampling temperature. In `--spec auto`, after a stretch of rejected drafts, the controller periodically retries a full DFlash2 block when plain decoding wins. It leaves winning prompt lookups and short end-of-request blocks alone. The benchmark below uses the launcher's original 1M defaults.
+This scales the draft temperature, not the target model's sampling temperature. The benchmark below uses the launcher's original 1M defaults.
+
+With DFlash2, `--spec auto` chooses how many proposed tokens to verify (0–7) from recent acceptance by position and measured step times. It can skip the next draft pass during plain decoding, periodically retry the full block, or use prompt lookup. The draft pass itself still produces seven candidates when enabled. Use `--spec dflash` to keep verifying the full available block. Changing widths can change seeded text.
 
 ### Prefill and session snapshots
 

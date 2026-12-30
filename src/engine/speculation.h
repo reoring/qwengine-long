@@ -3,7 +3,7 @@
 // Cost-model speculation controller (pure host logic).
 //
 // Each decode round verifies T = 1 + k tokens in one step: the next token plus k drafts from one
-// source — MTP (up to 3 drafts produced by the previous step) or prompt lookup (up to 8 drafts).
+// source — MTP (up to 3), DFlash2 (up to 7) or prompt lookup (up to 7).
 // The controller picks the (source, k) maximizing expected committed tokens per second:
 //
 //   value(source, k) = (1 + Σ_{i=1..k} Π_{j=1..i} a_j) / L(1 + k)
@@ -21,7 +21,7 @@
 //    engine's state and with other GPU work, and such changes hit every width alike. A per-width
 //    estimate would charge them to the width in use, and a width abandoned for that reason would
 //    keep its bad estimate for good.
-//  - γ: GPU cost of one more token relative to D (its hot experts). Starts at 0.08 and is learned
+//  - γ: GPU cost of one more token relative to D (its hot experts). Starts at 0.06 and is learned
 //    from steps whose width differs from the recent ones.
 //  - c: how much of the CPU tier's work delays the step (the GPU's own expert work hides the
 //    rest). Starts at 0.7 and is learned from the step-to-step variation of C.
@@ -34,8 +34,10 @@
 //    best choice leaves out: a round verifies one draft fewer or one more than the best choice
 //    (alternating, as available; never plain decode). Probes come at least 32 decisions apart,
 //    and further apart (up to 128) the more throughput the model expects one to lose, so that
-//    they target a 0.4% overhead budget. Auto with DFlash2 probes only a full
-//    block when plain decode wins; pinned DFlash2 never probes.
+//    they target a 0.4% overhead budget. Auto with DFlash2 probes a full block
+//    after narrowing, so it still observes later positions. While paused, it
+//    skips proposal generation and re-arms once per 32 rounds to detect recovery.
+//    Pinned DFlash2 never probes.
 // Acceptance:
 //  - MTP: per-position conditional acceptance averages a_1..a_3 starting at 0.7/0.65/0.65. A
 //    round that offered n drafts and accepted m observes position i for i ≤ min(n, m + 1) only
@@ -70,6 +72,7 @@ struct SpecDecision {
   int k = 0;              // drafts to verify; step width T = 1 + k
   double value = 0.0;     // expected committed tokens per second of the choice
   bool probe = false;     // exploratory round rather than the predicted best choice
+  bool skip_dflash = false;  // omit the next proposal, only on plain Auto rounds
   int width() const { return 1 + k; }
 };
 
@@ -100,6 +103,7 @@ class SpeculationController {
   static constexpr std::array<double, kMaxModelDrafts> kDflashAcceptance{
       0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68};
   static constexpr double kStartWeight = 10.0;   // observations a starting value counts as
+  static constexpr double kDflashMaxWeight = 16.0;  // respond to changes within one answer
   static constexpr double kMaxWeight = 50.0, kMinWeight = 5.0;
   static constexpr double kWeightDecay = 0.99;   // per round that does not offer the position
   static constexpr double kLookupAlpha = 0.05;   // lookup window EMAs
@@ -119,7 +123,10 @@ class SpeculationController {
   static constexpr double kProbeBudget = 0.004;  // share of throughput probes may cost
 
   explicit SpeculationController(SpeculationMode mode, int max_mtp = kMaxMtpDrafts,
-                                 int max_lookup = kMaxLookupDrafts);
+                                 int max_lookup = kMaxLookupDrafts, bool dflash = false);
+
+  // Latency estimates carry over, but a new request may be a very different task.
+  void begin_request();
 
   // Chooses the source and draft count for the next round. `*_available` are the drafts the
   // sources can supply now; `lookup_token_prob` is PromptLookup's per-token probability
@@ -128,9 +135,9 @@ class SpeculationController {
   SpecDecision decide(int mtp_drafts_available, int lookup_drafts_available, float lookup_token_prob,
                       int lookup_window = 0);
 
-  // Measured wall time of one verify/decode step of width T (1..9) and the time its CPU expert
+  // Measured wall time of one verify/decode step of width T (1..8) and the time its CPU expert
   // tier worked (summed over the layers).
-  void record_step(int T, double seconds, double cpu_seconds);
+  void record_step(int T, double seconds, double cpu_seconds, bool skipped_dflash = false);
   // Outcome of a round that verified `offered` drafts of which the first `accepted` matched.
   void record_mtp_outcome(int offered, int accepted);
   void record_lookup_outcome(int window, int offered, int accepted);
@@ -144,7 +151,7 @@ class SpeculationController {
   double cpu_delay() const { return cpu_delay_; }           // c
   double cpu_token_seconds() const { return cpu_token_; }   // κ
   uint64_t steps_measured(int T) const { return measured_[size_t(T - 1)]; }
-  double mtp_acceptance(int position) const { return mtp_accept_[size_t(position - 1)]; }  // 1..3
+  double mtp_acceptance(int position) const { return mtp_accept_[size_t(position - 1)]; }  // 1..7
   double lookup_acceptance(int window) const;                                             // 8/4/2
   double expected_value(SpecSource source, int k, double lookup_token_prob = 0.0) const;
 
@@ -165,6 +172,8 @@ class SpeculationController {
   SpeculationMode mode_;
   int max_mtp_;
   int max_lookup_;
+  bool adaptive_dflash_;
+  double plain_seconds_ = 0.0;
   double base_ = kBaseSeconds;
   double token_share_ = kTokenShare;
   double cpu_delay_ = kCpuDelay;

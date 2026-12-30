@@ -42,13 +42,22 @@ const char* to_string(SpecSource s) {
   return "?";
 }
 
-SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
+SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup,
+                                             bool dflash)
     : mode_(mode),
       max_mtp_(std::clamp(max_mtp, 0, kMaxModelDrafts)),
-      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)) {
-  if (mode_ == SpeculationMode::DFlash || max_mtp_ > kMaxMtpDrafts) {
+      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)),
+      adaptive_dflash_(mode == SpeculationMode::Auto && (dflash || max_mtp_ > kMaxMtpDrafts)) {
+  if (mode_ == SpeculationMode::DFlash || adaptive_dflash_) {
     mtp_accept_ = kDflashAcceptance;
   }
+}
+
+void SpeculationController::begin_request() {
+  if (!adaptive_dflash_) return;
+  mtp_accept_ = kDflashAcceptance;
+  mtp_weight_.fill(kStartWeight);
+  since_probe_ = 0;
 }
 
 int SpeculationController::window_index(int window) {
@@ -68,6 +77,7 @@ double SpeculationController::lookup_prob(float token_prob, int window) const {
 }
 
 double SpeculationController::step_latency(int T) const {
+  if (T == 1 && plain_seconds_ > 0.0) return plain_seconds_;
   const double t = double(std::clamp(T, 1, kMaxWidth));
   return base_ * (1.0 + token_share_ * t) + cpu_delay_ * cpu_token_ * t;
 }
@@ -109,16 +119,13 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   }
 
   SpecDecision best{SpecSource::None, 0, 1.0 / step_latency(1)};
-  const bool dflash_mode = max_mtp_ > kMaxMtpDrafts;
-  // Walk widths in increasing order; a candidate must beat the best by a relative margin, so
-  // ties keep the smaller T (and MTP over lookup at equal T).
-  // For DFlash2 (block=7), all 7 drafts are generated in one fixed-cost parallel forward pass
-  // and T=8 costs only ~20% more than T=4, so avoid shrinking DFlash2 into intermediate widths
-  // (k=1..6) where LMS latency noise traps it below optimal throughput; compare full-block DFlash2
-  // directly against Prompt Lookup (1..klook) and plain decode.
+  // The draft pass costs the same for all prefixes, but target verification does not.
+  // Score each possible prefix using only previous rounds, never the proposed IDs.
+  double tokens = 1.0, run = 1.0;
   for (int k = 1; k <= std::max(kmtp, klook); ++k) {
-    if (k <= kmtp && (!dflash_mode || k == kmtp)) {
-      const double v = value(SpecSource::Mtp, k);
+    if (k <= kmtp) {
+      tokens += (run *= mtp_accept_[size_t(k - 1)]);
+      const double v = tokens / step_latency(1 + k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
     }
     if (k <= klook) {
@@ -126,19 +133,25 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Lookup, k, v};
     }
   }
-  // Plain rounds age the weights but cannot change acceptance estimates. Retry a
-  // full DFlash block occasionally, without displacing a winning lookup or
-  // probing a shortened block at the end of a request.
-  if (dflash_mode && best.source == SpecSource::Mtp) since_probe_ = 0;
-  const bool can_probe = dflash_mode
-      ? mode_ == SpeculationMode::Auto && best.source == SpecSource::None && kmtp == max_mtp_
-      : kmtp > 0 || klook > 0;
-  if (can_probe && ++since_probe_ >= kProbeInterval) {
+  // Only the first rejection is observed. Retry the full block periodically
+  // instead of letting the unsampled suffix keep a stale low estimate forever.
+  bool can_probe = kmtp > 0 || klook > 0;
+  if (adaptive_dflash_) {
+    if (best.source == SpecSource::Mtp && best.k == max_mtp_) since_probe_ = 0;
+    can_probe = best.source != SpecSource::Lookup && best.k < max_mtp_;
+    if (can_probe) ++since_probe_;
+    // Re-arm one round before the probe: the previous step supplies its drafts.
+    best.skip_dflash = best.source == SpecSource::None && since_probe_ < kProbeInterval - 1;
+    can_probe = can_probe && kmtp == max_mtp_;
+  } else if (can_probe) {
+    ++since_probe_;
+  }
+  if (can_probe && since_probe_ >= kProbeInterval) {
     const SpecSource source = best.source != SpecSource::None
                                   ? best.source
                                   : (kmtp > 0 ? SpecSource::Mtp : SpecSource::Lookup);
     int k = kmtp;
-    if (!dflash_mode) {
+    if (!adaptive_dflash_) {
       const int available = source == SpecSource::Mtp ? kmtp : klook;
       const int wider = best.k < available ? best.k + 1 : 0;
       const int narrower = best.k > 1 ? best.k - 1 : 0;
@@ -151,7 +164,9 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
       const double lost_rounds =
           std::max(0.0, best.value - probe_value) * step_latency(1 + k) /
           (best.value * step_latency(1 + best.k));
-      const double interval = std::min(double(kMaxProbeInterval), lost_rounds / kProbeBudget);
+      const double interval = adaptive_dflash_ && best.source == SpecSource::None
+                                  ? double(kProbeInterval)
+                                  : std::min(double(kMaxProbeInterval), lost_rounds / kProbeBudget);
       if (double(since_probe_) >= interval) {
         probe_wider_ = k < best.k;
         best = {source, k, probe_value, true};
@@ -164,10 +179,19 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   return best;
 }
 
-void SpeculationController::record_step(int T, double seconds, double cpu_seconds) {
+void SpeculationController::record_step(int T, double seconds, double cpu_seconds, bool skipped_dflash) {
   if (T < 1 || T > kMaxWidth || !(seconds > 0.0) || !std::isfinite(seconds)) return;
   if (!(cpu_seconds >= 0.0) || !std::isfinite(cpu_seconds)) cpu_seconds = 0.0;
   ++measured_[size_t(T - 1)];
+  if (adaptive_dflash_ && T == 1) {
+    // Re-arming pays for a full draft forward. Neither T=1 variant estimates
+    // the marginal cost of adding a token to a verification block.
+    if (skipped_dflash) {
+      if (plain_seconds_ == 0.0) plain_seconds_ = seconds;
+      else plain_seconds_ += kBaseAlpha * (seconds - plain_seconds_);
+    }
+    return;
+  }
   const double t = double(T);
   if (!measured_any_) {
     // The first step sets the level and the CPU work per token.
@@ -209,7 +233,7 @@ void SpeculationController::record_mtp_outcome(int offered, int accepted) {
   const int observed = std::min({offered, accepted + 1, max_mtp_});
   for (int i = 0; i < observed; ++i) {
     double& w = mtp_weight_[size_t(i)];
-    w = std::min(kMaxWeight, w + 1.0);
+    w = std::min(adaptive_dflash_ ? kDflashMaxWeight : kMaxWeight, w + 1.0);
     mtp_accept_[size_t(i)] += ((i < accepted ? 1.0 : 0.0) - mtp_accept_[size_t(i)]) / w;
   }
   age_mtp(offered);

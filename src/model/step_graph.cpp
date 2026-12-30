@@ -316,7 +316,8 @@ StepResult StepRunner::first_token(int32_t length) {
     return finish(secs, draft);
 }
 
-StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts) {
+StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts,
+                            bool skip_dflash) {
     const int32_t k = int32_t(drafts.size());
     const int32_t T = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");
@@ -324,9 +325,13 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
+    const bool plain_dflash = dflash_ && T == 1 && skip_dflash;
     const bool draft = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
-                       (dflash_ && rt_.options().max_context - p0 - T >= 1);
-    const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft);
+                       (dflash_ && !plain_dflash && rt_.options().max_context - p0 - T >= 1);
+    const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft || plain_dflash);
+    // Slot zero is unused by ordinary widths. Do not replay the T=1 proposal
+    // graph while paused, or reuse the cheaper graph when re-arming.
+    const auto graph_slot = std::size_t(plain_dflash ? 0 : T);
     cudaStream_t s   = rt_.stream();
     const uint32_t seq = rt_.next_seq();
 
@@ -346,8 +351,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
     in_host_->rope_delta     = rt_.rope_delta();
 
-    if (graph && !graphs_[std::size_t(T)]) {
-        auto& g = graphs_[std::size_t(T)];
+    if (graph && !graphs_[graph_slot]) {
+        auto& g = graphs_[graph_slot];
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });
         g = std::make_unique<DecodeGraphExecutable>();
@@ -367,7 +372,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.sync_dflash_supplement(s);
     }
     if (graph) {
-        graphs_[std::size_t(T)]->launch(s);
+        graphs_[graph_slot]->launch(s);
     } else {
         enqueue_step(T, s, draft);
     }
