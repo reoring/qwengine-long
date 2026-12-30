@@ -57,6 +57,53 @@ void test_speculation_controller() {
     std::cout << "  speculation_controller ok\n";
 }
 
+void test_dflash_recovery() {
+    using namespace qwengine::engine;
+    constexpr int block = SpeculationController::kMaxDflashDrafts;
+    constexpr int limit = SpeculationController::kMaxProbeInterval;
+    SpeculationController ctrl(SpeculationMode::Auto, block);
+
+    // A low-acceptance stretch should fall back to plain decode, not force DFlash forever.
+    int plain = 0;
+    for (int i = 0; i < 4 * limit; ++i) {
+        auto d = ctrl.decide(block, 0, 0);
+        if (d.source == SpecSource::None) {
+            ++plain;
+            ctrl.record_plain_round();
+        } else {
+            require(d.source == SpecSource::Mtp && d.k == block, "only full DFlash blocks");
+            ctrl.record_mtp_outcome(d.k, 0);
+        }
+    }
+    require(plain > 3 * limit, "rejected drafts should not dominate plain decode");
+
+    for (int i = 0; i < limit; ++i) {
+        auto d = ctrl.decide(block, block, 1.0f);
+        require(d.source == SpecSource::Lookup && !d.probe, "preserve a winning lookup");
+        ctrl.record_lookup_outcome(8, d.k, d.k);
+        require(ctrl.decide(0, 0, 0).source == SpecSource::None, "no unavailable drafts");
+        require(!ctrl.decide(block - 1, 0, 0).probe, "no partial DFlash probes");
+    }
+
+    // A predictable continuation must recover even with unchanged step costs.
+    int first_probe = -1;
+    for (int i = 0; i < 3 * limit; ++i) {
+        auto d = ctrl.decide(block, 0, 0);
+        if (d.source == SpecSource::None) {
+            ctrl.record_plain_round();
+            continue;
+        }
+        require(d.source == SpecSource::Mtp && d.k == block, "full DFlash recovery");
+        if (!d.probe) {
+            require(first_probe >= 0 && first_probe < limit, "bounded DFlash retry");
+            return;
+        }
+        if (first_probe < 0) first_probe = i;
+        ctrl.record_mtp_outcome(d.k, d.k);
+    }
+    require(false, "DFlash did not recover from plain decode");
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -115,6 +162,7 @@ int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_dflash_recovery();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

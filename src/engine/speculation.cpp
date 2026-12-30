@@ -126,18 +126,24 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Lookup, k, v};
     }
   }
-  // Probe: one draft more or fewer than the best choice, from its source (from plain decode: the
-  // first draft of a source that has one), so that γ keeps being observed. The rounds between
-  // probes grow with the throughput the model expects a probe to lose, which keeps that loss
-  // within kProbeBudget.
-  if (!dflash_mode && (kmtp > 0 || klook > 0) && ++since_probe_ >= kProbeInterval) {
+  // Plain rounds age the weights but cannot change acceptance estimates. Retry a
+  // full DFlash block occasionally, without displacing a winning lookup or
+  // probing a shortened block at the end of a request.
+  if (dflash_mode && best.source == SpecSource::Mtp) since_probe_ = 0;
+  const bool can_probe = dflash_mode
+      ? mode_ == SpeculationMode::Auto && best.source == SpecSource::None && kmtp == max_mtp_
+      : kmtp > 0 || klook > 0;
+  if (can_probe && ++since_probe_ >= kProbeInterval) {
     const SpecSource source = best.source != SpecSource::None
                                   ? best.source
                                   : (kmtp > 0 ? SpecSource::Mtp : SpecSource::Lookup);
-    const int available = source == SpecSource::Mtp ? kmtp : klook;
-    const int wider = best.k + 1 <= available ? best.k + 1 : 0;
-    const int narrower = best.k - 1 >= 1 ? best.k - 1 : 0;
-    const int k = probe_wider_ ? (wider ? wider : narrower) : (narrower ? narrower : wider);
+    int k = kmtp;
+    if (!dflash_mode) {
+      const int available = source == SpecSource::Mtp ? kmtp : klook;
+      const int wider = best.k < available ? best.k + 1 : 0;
+      const int narrower = best.k > 1 ? best.k - 1 : 0;
+      k = probe_wider_ ? (wider ? wider : narrower) : (narrower ? narrower : wider);
+    }
     if (k > 0) {
       const double probe_value = value(source, k);
       // Tokens the best choice commits during the probe's step, less the probe's own, in rounds

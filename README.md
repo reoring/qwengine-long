@@ -75,6 +75,14 @@ curl -fsS http://127.0.0.1:30067/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b-qwengine","messages":[{"role":"user","content":"What is 17 times 23?"}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":64}'
 ```
 
+### 512K with the full DFlash2 vocabulary
+
+```sh
+QWENGINE_DFLASH_DRAFT_TEMP_SCALE=0.70 ./scripts/serve-long.sh --ctx 524288 --dflash-full-head
+```
+
+This scales the draft temperature, not the target model's sampling temperature. In `--spec auto`, after a stretch of rejected drafts, the controller periodically retries a full DFlash2 block when plain decoding wins. It leaves winning prompt lookups and short end-of-request blocks alone. The benchmark below uses the launcher's original 1M defaults.
+
 ## Reproduce the comparison
 
 ```sh

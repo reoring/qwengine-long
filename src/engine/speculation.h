@@ -34,7 +34,8 @@
 //    best choice leaves out: a round verifies one draft fewer or one more than the best choice
 //    (alternating, as available; never plain decode). Probes come at least 32 decisions apart,
 //    and further apart (up to 128) the more throughput the model expects one to lose, so that
-//    they cost at most 0.4% of it.
+//    they target a 0.4% overhead budget. Auto with DFlash2 probes only a full
+//    block when plain decode wins; pinned DFlash2 never probes.
 // Acceptance:
 //  - MTP: per-position conditional acceptance averages a_1..a_3 starting at 0.7/0.65/0.65. A
 //    round that offered n drafts and accepted m observes position i for i ≤ min(n, m + 1) only
@@ -68,7 +69,7 @@ struct SpecDecision {
   SpecSource source = SpecSource::None;
   int k = 0;              // drafts to verify; step width T = 1 + k
   double value = 0.0;     // expected committed tokens per second of the choice
-  bool probe = false;     // a probe round: one draft off the best choice
+  bool probe = false;     // exploratory round rather than the predicted best choice
   int width() const { return 1 + k; }
 };
 
