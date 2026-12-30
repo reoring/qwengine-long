@@ -36,6 +36,11 @@ target_link_libraries(test_dflash2 PRIVATE
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
 
+add_executable(test_gdn_prefill test_gdn_prefill.cu)
+qwengine_internal_includes(test_gdn_prefill)
+target_link_libraries(test_gdn_prefill PRIVATE qwengine_kernels_gdn)
+add_test(NAME gdn_prefill COMMAND test_gdn_prefill)
+
 add_executable(test_qsa_long test_qsa_long.cu)
 qwengine_internal_includes(test_qsa_long)
 target_link_libraries(test_qsa_long PRIVATE qwengine_kernels_qsa qwengine_core CUDA::cudart)

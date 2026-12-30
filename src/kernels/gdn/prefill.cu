@@ -1,3 +1,4 @@
+// qwengine-long: widen the scan tile and pipeline FP32 input loads on SM120.
 // GDN prefill recurrence: an FP32-accurate chunked (WY) form over the leading T - T%64 tokens and
 // the per-token recurrent kernel for the tail.
 //
@@ -116,7 +117,6 @@ constexpr int kD       = 128;       // head dim
 constexpr int kPad     = kD + 4;    // padded FP32 row stride of [64][128] smem tiles
 constexpr int kApad    = kBT + 4;   // padded row stride of [64][64] smem tiles
 constexpr int kThreads = 256;
-constexpr int kVTile   = 16;        // value rows per scan CTA
 constexpr std::size_t kAlign = 256;
 
 void require(bool condition, const char* message) {
@@ -300,18 +300,49 @@ __global__ void __launch_bounds__(kThreads)
     for (int i = 0; i < kBT; ++i) { dst[static_cast<std::int64_t>(i) * kValueDim] = x[i]; }
 }
 
-// Stage 2, one CTA per (value head, 16-row value tile), sequential over chunks: v_new, outputs and
-// the state update. The state tile stays in shared memory for the whole sequence.
+// Stage 2: 32 value rows per CTA gives 128 CTAs for 32 heads, fitting in one wave on
+// the PRO 6000. Each thread still handles four values, with the same FP32 reduction order.
+constexpr int kVTile       = 32;
+constexpr int kVGroups     = kVTile / 4;
+constexpr int kScanThreads = kBT * kVGroups;
+static_assert(kVTile * kD <= kBT * kApad);  // state partials reuse A in phase c
+
+// Stage the next matrix in registers while the current phase still owns shared memory.
+template <int Cols>
+struct ScanTile {
+    static constexpr int kVecs  = Cols / 4;
+    static constexpr int kCount = kBT * kVecs / kScanThreads;
+    static_assert(kBT * kVecs % kScanThreads == 0);
+    float4 values[kCount];
+
+    __device__ __forceinline__ void load(const float* src, int stride) {
+#pragma unroll
+        for (int i = 0; i < kCount; ++i) {
+            const int v = threadIdx.x + i * kScanThreads;
+            values[i] = ld4(src + (v / kVecs) * stride + (v % kVecs) * 4);
+        }
+    }
+
+    __device__ __forceinline__ void store(float* dst, int stride, const float* scales = nullptr) const {
+#pragma unroll
+        for (int i = 0; i < kCount; ++i) {
+            const int v   = threadIdx.x + i * kScanThreads;
+            const int row = v / kVecs;
+            st4(dst + row * stride + (v % kVecs) * 4,
+                scales ? scale4(values[i], scales[row]) : values[i]);
+        }
+    }
+};
 constexpr int kScanSmemFloats = kVTile * kPad + kBT * kPad + kBT * kApad + kBT * kVTile + 2 * kBT;
 
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kScanThreads)
     chunk_scan_kernel(const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
                       ChunkBuffers ws, int chunks) {
     extern __shared__ float4 smem4[];
-    float* const S   = reinterpret_cast<float*>(smem4);  // [16][kPad] state rows v0..v0+15
+    float* const S   = reinterpret_cast<float*>(smem4);  // [32][kPad]
     float* const buf = S + kVTile * kPad;                  // [64][kPad] W, then Q e^G, then K decay
     float* const A   = buf + kBT * kPad;                   // [64][kApad]
-    float* const Vn  = A + kBT * kApad;                    // [64][16]
+    float* const Vn  = A + kBT * kApad;                    // [16 token groups][32 values][4 tokens]
     float* const eg  = Vn + kBT * kVTile;                  // [64]
     float* const ekd = eg + kBT;                           // [64]
 
@@ -321,23 +352,21 @@ __global__ void __launch_bounds__(kThreads)
     const int v0   = static_cast<int>(blockIdx.y) * kVTile;
     const std::int64_t state_base = (static_cast<std::int64_t>(h) * kD + v0) * kD;
 
-    for (int i = tid; i < kVTile * (kD / 4); i += kThreads) {
+    for (int i = tid; i < kVTile * (kD / 4); i += kScanThreads) {
         const int r  = i / (kD / 4);
         const int c4 = (i % (kD / 4)) * 4;
         st4(S + r * kPad + c4, ld4(state_in + state_base + r * kD + c4));
     }
 
-    // Phases a/b: thread (t, vg) owns token t and value rows vg + 4r (phase c has its own tiling).
-    const int t  = tid / 4;
-    const int vg = tid % 4;
+    // Phases a/b: eight adjacent lanes own one token and four groups of eight values.
+    const int t  = tid / kVGroups;
+    const int vg = tid % kVGroups;
+    ScanTile<kD> w_tile;
+    w_tile.load(ws.W + h * kD, kValueDim);
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const std::int64_t t0 = static_cast<std::int64_t>(chunk) * kBT;
-        for (int i = tid; i < kBT * (kD / 4); i += kThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4, ld4(ws.W + ((t0 + r) * kValueHeads + h) * kD + c4));
-        }
+        w_tile.store(buf, kPad);
         if (tid < kBT) {
             eg[tid]  = ws.eg[(t0 + tid) * kValueHeads + h];
             ekd[tid] = ws.ekd[(t0 + tid) * kValueHeads + h];
@@ -345,16 +374,22 @@ __global__ void __launch_bounds__(kThreads)
         float acc[4];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            acc[r] = ws.U[((t0 + t) * kValueHeads + h) * kD + v0 + vg + 4 * r];
+            acc[r] = ws.U[((t0 + t) * kValueHeads + h) * kD + v0 + vg + kVGroups * r];
         }
         __syncthreads();
+
+        ScanTile<kD> q_tile;
+        ScanTile<kBT> a_tile;
+        const auto qk_offset = (t0 * kQkHeads + qh) * kD;
+        q_tile.load(ws.qn + qk_offset, kKeyDim);
+        a_tile.load(ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT, kBT);
 
         // (a) v_new = U - W S^T.
         for (int c = 0; c < kD; c += 4) {
             const float4 w = ld4(buf + t * kPad + c);
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const float4 s = ld4(S + (vg + 4 * r) * kPad + c);
+                const float4 s = ld4(S + (vg + kVGroups * r) * kPad + c);
                 acc[r] = fmaf(-w.x, s.x, acc[r]);
                 acc[r] = fmaf(-w.y, s.y, acc[r]);
                 acc[r] = fmaf(-w.z, s.z, acc[r]);
@@ -362,53 +397,42 @@ __global__ void __launch_bounds__(kThreads)
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) { Vn[t * kVTile + vg + 4 * r] = acc[r]; }
+        for (int r = 0; r < 4; ++r) {
+            Vn[(t / 4 * kVTile + vg + kVGroups * r) * 4 + t % 4] = acc[r];
+        }
         __syncthreads();
 
         // (b) outputs from the pre-chunk state and the intra-chunk term.
-        for (int i = tid; i < kBT * (kD / 4); i += kThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4,
-                scale4(ld4(ws.qn + ((t0 + r) * kQkHeads + qh) * kD + c4), eg[r]));
-        }
-        const float* const aqk = ws.aqk + (static_cast<std::int64_t>(chunk) * kValueHeads + h) * kBT * kBT;
-        for (int i = tid; i < kBT * (kBT / 4); i += kThreads) {
-            const int r  = i / (kBT / 4);
-            const int c4 = (i % (kBT / 4)) * 4;
-            st4(A + r * kApad + c4, ld4(aqk + r * kBT + c4));
-        }
+        q_tile.store(buf, kPad, eg);
+        a_tile.store(A, kApad);
         __syncthreads();
+        ScanTile<kD> k_tile;
+        k_tile.load(ws.kn + qk_offset, kKeyDim);
         float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int c = 0; c < kD; c += 4) {
             const float4 q = ld4(buf + t * kPad + c);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) { o[r] = dot4(q, ld4(S + (vg + 4 * r) * kPad + c), o[r]); }
+            for (int r = 0; r < 4; ++r) { o[r] = dot4(q, ld4(S + (vg + kVGroups * r) * kPad + c), o[r]); }
         }
         for (int s = 0; s <= t; s += 4) {
             const float4 a = ld4(A + t * kApad + s);
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const int vr = vg + 4 * r;
-                o[r] = fmaf(a.x, Vn[(s + 0) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.y, Vn[(s + 1) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.z, Vn[(s + 2) * kVTile + vr], o[r]);
-                o[r] = fmaf(a.w, Vn[(s + 3) * kVTile + vr], o[r]);
+                const int vr = vg + kVGroups * r;
+                o[r] = dot4(a, ld4(Vn + (s / 4 * kVTile + vr) * 4), o[r]);
             }
         }
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            out[(t0 + t) * kValueDim + static_cast<std::int64_t>(h) * kD + v0 + vg + 4 * r] =
+            out[(t0 + t) * kValueDim + static_cast<std::int64_t>(h) * kD + v0 + vg + kVGroups * r] =
                 __float2bfloat16_rn(o[r] * gdn::kOutputScale);
         }
         __syncthreads();
 
         // (c) S = S e^{G_63} + sum_t v_new_t (k_t e^{G_63 - G_t})^T.
-        for (int i = tid; i < kBT * (kD / 4); i += kThreads) {
-            const int r  = i / (kD / 4);
-            const int c4 = (i % (kD / 4)) * 4;
-            st4(buf + r * kPad + c4,
-                scale4(ld4(ws.kn + ((t0 + r) * kQkHeads + qh) * kD + c4), ekd[r]));
+        k_tile.store(buf, kPad, ekd);
+        if (chunk + 1 < chunks) {
+            w_tile.load(ws.W + ((t0 + kBT) * kValueHeads + h) * kD, kValueDim);
         }
         const float dl = ws.dlast[chunk * kValueHeads + h];
         __syncthreads();
@@ -417,20 +441,20 @@ __global__ void __launch_bounds__(kThreads)
             // [32 half, 32 half + 32). The upper half's partial sums go through A (free after
             // phase b) and the lower half adds them after its own tokens.
             const int vq   = tid / 64;
-            const int kq   = (tid / 2) % 32;
-            const int half = tid % 2;
+            const int kq   = tid % 32;
+            const int half = (tid / 32) % 2;
             float4 st[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 st[r] = half == 0 ? scale4(ld4(S + (4 * vq + r) * kPad + 4 * kq), dl)
                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
-#pragma unroll 4
+#pragma unroll 8
             for (int i = 0; i < kBT / 2; ++i) {
                 const int tt    = half * (kBT / 2) + i;
                 const float4 kd = ld4(buf + tt * kPad + 4 * kq);
-                const float4 vn = ld4(Vn + tt * kVTile + 4 * vq);
-                const float vr[4] = {vn.x, vn.y, vn.z, vn.w};
+                const float* vn = Vn + (tt / 4 * kVTile + 4 * vq) * 4 + tt % 4;
+                const float vr[4] = {vn[0], vn[4], vn[8], vn[12]};
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     st[r].x = fmaf(kd.x, vr[r], st[r].x);
@@ -439,7 +463,7 @@ __global__ void __launch_bounds__(kThreads)
                     st[r].w = fmaf(kd.w, vr[r], st[r].w);
                 }
             }
-            float* const partial = A;  // [16][128]
+            float* const partial = A;  // [32][128]
             if (half == 1) {
 #pragma unroll
                 for (int r = 0; r < 4; ++r) { st4(partial + (4 * vq + r) * kD + 4 * kq, st[r]); }
@@ -457,7 +481,7 @@ __global__ void __launch_bounds__(kThreads)
         __syncthreads();
     }
 
-    for (int i = tid; i < kVTile * (kD / 4); i += kThreads) {
+    for (int i = tid; i < kVTile * (kD / 4); i += kScanThreads) {
         const int r  = i / (kD / 4);
         const int c4 = (i % (kD / 4)) * 4;
         st4(state_out + state_base + r * kD + c4, ld4(S + r * kPad + c4));
@@ -518,7 +542,7 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
         CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel,
                                         cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared));
-        chunk_scan_kernel<<<dim3(kValueHeads, kHeadDim / kVTile), kThreads, scan_smem, stream>>>(
+        chunk_scan_kernel<<<dim3(kValueHeads, kHeadDim / kVTile), kScanThreads, scan_smem, stream>>>(
             state_in, state_out, core, ws, chunks);
         CUDA_CHECK(cudaGetLastError());
     }
