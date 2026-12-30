@@ -1,4 +1,5 @@
 // Prefill grouped NVFP4 MoE kernels for Qwen4-35B-A3B.
+// qwengine-long: parallel expert offsets and vectorized scale staging on SM120.
 // Adapted from ingine:native/src/kernels/prefill/{moe,wgemm}.cu (Apache-2.0):
 //   H = 2048, I = 512, E = 256, TOPK = 8.
 //   Softmax-renormalized top-8 routing, on-the-fly NVFP4 decoding into BF16 MMA tiles,
@@ -50,12 +51,6 @@ __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :
                  : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
-}
-
-__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
-                 :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src));
 }
 
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
@@ -174,19 +169,38 @@ __global__ void prefill_topk_kernel(const float* __restrict__ logits, int ld, in
 
 __global__ void __launch_bounds__(1024)
 prefill_route_kernel(const int* __restrict__ idx, int T, int TR, MoePrefillWorkspace w) {
-    __shared__ int offs[kExperts], tile0[kExperts + 1], cursor[kExperts];
+    __shared__ int offs[kExperts], tile0[kExperts], cursor[kExperts];
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        int o = 0, tl = 0;
-        for (int e = 0; e < kExperts; ++e) {
-            const int c = w.counts[e];
-            offs[e] = o;
-            tile0[e] = tl;
-            o += c;
-            tl += (c + TR - 1) / TR;
+    if (tid < 32) {
+        // One warp scans contiguous groups of experts, then adds the group prefixes.
+        constexpr int group = kExperts / 32;
+        static_assert(kExperts % 32 == 0);
+        int rows[group], tiles[group];
+        int nr = 0, nt = 0;
+#pragma unroll
+        for (int i = 0; i < group; ++i) {
+            const int c = w.counts[tid * group + i];
+            rows[i] = nr;
+            tiles[i] = nt;
+            nr += c;
+            nt += (c + TR - 1) / TR;
         }
-        tile0[kExperts] = tl;
-        *w.tiles_n = tl;
+        int r = nr, t = nt;
+#pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            const int dr = __shfl_up_sync(0xffffffffu, r, d);
+            const int dt = __shfl_up_sync(0xffffffffu, t, d);
+            if (tid >= d) {
+                r += dr;
+                t += dt;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < group; ++i) {
+            offs[tid * group + i] = rows[i] + r - nr;
+            tile0[tid * group + i] = tiles[i] + t - nt;
+        }
+        if (tid == 31) *w.tiles_n = t;
     }
     if (tid < kExperts) cursor[tid] = 0;
     __syncthreads();
@@ -232,8 +246,7 @@ struct Cfg {
     static constexpr int WS = TM <= 32 ? 6 : 3;
     static_assert(R * (WS - 1) >= AS);
     static constexpr int WCODE = WK / 2;       // 64
-    static constexpr int WSTRIDE = WCODE + 16; // 80
-    static constexpr int W_BYTES = TN * WSTRIDE;
+    static constexpr int W_BYTES = TN * WCODE;
     static constexpr int A_BYTES = TM * BK * 2;
     static constexpr int SC_BYTES = TN * SCALE_ROW;
     static constexpr int OFF_W = AS * A_BYTES;
@@ -320,7 +333,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
         for (int i = 0; i < TN * CPR / NT; ++i) {
             const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
-            cp_async16(ws + row * C::WSTRIDE + ch * 16,
+            cp_async16(ws + row * C::WCODE + ch * 16,
                        code_tile + static_cast<std::int64_t>(row) * C::CODE_ROW + chunk * C::WCODE +
                            ch * 16);
         }
@@ -330,10 +343,10 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         cp_commit();
     };
 
-    for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
-        cp_async4(sc_smem + id * 4,
-                  scale_tile + (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
-                      (id * 4) % C::SCALE_ROW);
+    static_assert(C::SCALE_ROW % 16 == 0);
+#pragma unroll
+    for (int id = tid; id < C::SC_BYTES / 16; id += NT) {
+        cp_async16(sc_smem + id * 16, scale_tile + id * 16);
     }
 #pragma unroll
     for (int j = 0; j < C::WS - 1; ++j)
@@ -375,7 +388,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
             const __nv_bfloat162 s = sc[nt][kk];
-            const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+            const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WCODE + kc / 2);
             const std::uint32_t h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
             const std::uint32_t h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
             const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
@@ -387,7 +400,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     };
 
     unsigned bcur[BK / 16][2][2], bnext[BK / 16][2][2];
-#pragma unroll 1
+#pragma unroll 2
     for (int ks = 0; ks < KS; ++ks) {
         cp_wait<AS - 2>();
         __syncthreads();

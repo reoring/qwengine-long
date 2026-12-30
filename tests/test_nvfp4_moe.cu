@@ -122,7 +122,7 @@ void test_nvfp4_moe_decode_and_prefill() {
     exp.w2_scale        = static_cast<const uint8_t*>(d_w2_s.p);
     exp.w2_factor       = static_cast<const float*>(d_dfac.p);
 
-    constexpr int kMaxT = 35;
+    constexpr int kMaxT = 513; // first prefill width using 128-row expert tiles
     DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
     DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
     DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
@@ -134,7 +134,7 @@ void test_nvfp4_moe_decode_and_prefill() {
     MoeDecodeWorkspace dec_ws  = make_moe_decode_workspace(d_dec_ws.p);
     MoePrefillWorkspace pre_ws = make_moe_prefill_workspace(d_pre_ws.p, kMaxT);
 
-    auto run_case = [&](int T, bool check_decode) {
+    auto run_case = [&](int T, bool check_decode, bool tied = false) {
         std::vector<__nv_bfloat16> h_x(std::size_t(T) * kH);
         std::vector<float> h_router(std::size_t(T) * kRld, -50.0f);
         std::vector<float> h_yshared(std::size_t(T) * kH);
@@ -144,7 +144,8 @@ void test_nvfp4_moe_decode_and_prefill() {
         for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.5f);
         for (int t = 0; t < T; ++t) {
             for (int e = 0; e < kActiveExperts; ++e) {
-                h_router[std::size_t(t) * kRld + e] = fdist(rng) * 2.0f;
+                // With five tokens the upper eight slots must merge into the lower half.
+                h_router[std::size_t(t) * kRld + e] = tied ? 0.0f : fdist(rng) * 2.0f;
             }
             h_router[std::size_t(t) * kRld + kE] = 0.25f;
         }
@@ -174,6 +175,13 @@ void test_nvfp4_moe_decode_and_prefill() {
                                     static_cast<const float*>(d_yshared.p),
                                     static_cast<const float*>(d_inj.p), static_cast<float*>(d_X_dec.p),
                                     false, nullptr);
+            if (tied) {
+                std::vector<int> ids(T * kTopK);
+                CUDA_CHECK(cudaMemcpy(ids.data(), dec_ws.idx, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < T * kTopK; ++i) {
+                    require(ids[i] == i % kTopK, "equal scores must select the lowest expert IDs in order");
+                }
+            }
             h_X_dec.resize(h_X0.size());
             CUDA_CHECK(cudaMemcpy(h_X_dec.data(), d_X_dec.p, h_X_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
         }
@@ -287,8 +295,11 @@ void test_nvfp4_moe_decode_and_prefill() {
 
     run_case(1, true);
     run_case(4, true);
+    run_case(5, true, true);
+    run_case(7, true);
     run_case(8, true);
     run_case(35, false);
+    run_case(kMaxT, false);
 }
 
 void test_quantizers() {

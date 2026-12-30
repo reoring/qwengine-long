@@ -1,4 +1,5 @@
 // NVFP4 GPU-resident MoE decode/verify kernels for Qwen4-35B-A3B.
+// qwengine-long: cache block scales separately and parallelize expert selection on SM120.
 // Adapted from ingine:native/src/kernels/moe/moe.cu (Apache-2.0) for Qwen4-35B-A3B:
 //   H = 2048, I = 512, E = 256, TOPK = 8, MAXM = 8.
 //   Separate gate_factor / up_factor per expert via lane row-parity (g & 1).
@@ -52,16 +53,6 @@ __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
     return v;
 }
 
-__device__ __forceinline__ std::uint16_t ld_scale2(const void* p, std::uint64_t pol) {
-    std::uint16_t v;
-    if constexpr (l2::hinted<WEIGHT_L2>) {
-        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
-    }
-    return v;
-}
-
 __device__ __forceinline__ uint4 ld_dep(const void* p) {
     uint4 v;
     asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -93,7 +84,9 @@ __device__ __forceinline__ ChunkNvfp4 load_chunk(const std::uint8_t* codes,
                                                  std::uint64_t pol) {
     ChunkNvfp4 ch;
     ch.q = ld_stream(codes + 16 * c, pol);
-    ch.s = ld_scale2(scales + 2 * c, pol);
+    // Adjacent warps share a scale sector. Only the large code stream is evict-first.
+    // Keep immutable scale loads ahead of the dependent-launch wait like the codes.
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(ch.s) : "l"(scales + 2 * c));
     return ch;
 }
 
@@ -244,12 +237,11 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
     float sel_w[TOPK];
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
-        std::uint64_t win = my_best;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const std::uint64_t other = __shfl_xor_sync(0xffffffffu, win, o);
-            if (other > win) win = other;
-        }
+        // Lexicographic max: reduce score bits first, then the inverted id among ties.
+        const unsigned score = unsigned(my_best >> 32);
+        const unsigned best = __reduce_max_sync(0xffffffffu, score);
+        const unsigned id = __reduce_max_sync(0xffffffffu, score == best ? unsigned(my_best) : 0u);
+        const std::uint64_t win = (std::uint64_t(best) << 32) | id;
         sel_e[k] = id_from_order_key(win);
         sel_w[k] = score_from_order_key(win);
         if (my_best == win) {
@@ -349,25 +341,20 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             if (km0) {
                 const __nv_bfloat16 a0 = __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
                 const __nv_bfloat16 a2 = __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
-                while (km0) {
-                    const int k = __ffs(km0) - 1;
-                    km0 &= km0 - 1;
-                    const std::size_t base = (static_cast<std::size_t>(n0) * TOPK + k) * I;
-                    out[base + p0] = a0;
-                    out[base + p1] = a2;
-                }
+                // Top-k picks each expert at most once per token.
+                const int k = __ffs(km0) - 1;
+                const std::size_t base = (static_cast<std::size_t>(n0) * TOPK + k) * I;
+                out[base + p0] = a0;
+                out[base + p1] = a2;
             }
             std::uint32_t km1 = n1 < M ? std::uint32_t(mask >> (8 * n1)) & 0xffu : 0u;
             if (km1) {
                 const __nv_bfloat16 a1 = __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
                 const __nv_bfloat16 a3 = __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
-                while (km1) {
-                    const int k = __ffs(km1) - 1;
-                    km1 &= km1 - 1;
-                    const std::size_t base = (static_cast<std::size_t>(n1) * TOPK + k) * I;
-                    out[base + p0] = a1;
-                    out[base + p1] = a3;
-                }
+                const int k = __ffs(km1) - 1;
+                const std::size_t base = (static_cast<std::size_t>(n1) * TOPK + k) * I;
+                out[base + p0] = a1;
+                out[base + p1] = a3;
             }
         }
     }
@@ -403,14 +390,32 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         // bypass stale L1 lines from the previous layer (see pdl.cuh).
         const int lo = lane < nslots ? pdl_load_settled(idx + lane) : -1;
         const int hi = (MaxM > 4 && lane + 32 < nslots) ? pdl_load_settled(idx + lane + 32) : -1;
-        std::uint64_t remaining = nslots == 64 ? ~0ull : ((1ull << nslots) - 1);
+        // Compact in first-slot order with native 32-bit masks. When a low slot
+        // owns an expert, clear all of its high slots before scanning the rest.
+        unsigned low = __ballot_sync(0xffffffffu, lo >= 0);
+        unsigned high = __ballot_sync(0xffffffffu, hi >= 0);
         int u = 0;
-        for (; remaining; ++u) {
-            const int s = __ffsll(static_cast<long long>(remaining)) - 1;
-            const int e = __shfl_sync(0xffffffffu, s < 32 ? lo : hi, s & 31);
-            const std::uint64_t mask = slot_mask(e, lo, hi);
-            remaining &= ~mask;
-            if (lane == 0) uexp[u] = e, umask[u] = mask;
+        while (low) {
+            const int e = __shfl_sync(0xffffffffu, lo, __ffs(low) - 1);
+            const unsigned a = __ballot_sync(0xffffffffu, lo == e);
+            const unsigned b = __ballot_sync(0xffffffffu, hi == e);
+            low &= ~a;
+            high &= ~b;
+            if (lane == 0) {
+                uexp[u] = e;
+                umask[u] = std::uint64_t(a) | (std::uint64_t(b) << 32);
+            }
+            ++u;
+        }
+        while (high) {
+            const int e = __shfl_sync(0xffffffffu, hi, __ffs(high) - 1);
+            const unsigned mask = __ballot_sync(0xffffffffu, hi == e);
+            high &= ~mask;
+            if (lane == 0) {
+                uexp[u] = e;
+                umask[u] = std::uint64_t(mask) << 32;
+            }
+            ++u;
         }
         if (lane == 0) nuniq = u;
     }
@@ -486,19 +491,17 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
             const int n0 = 2 * t;
             const int n1 = 2 * t + 1;
             if (n0 < MaxM) {
-                std::uint32_t km0 = std::uint32_t(um >> (8 * n0)) & 0xffu;
-                while (km0) {
+                const std::uint32_t km0 = std::uint32_t(um >> (8 * n0)) & 0xffu;
+                if (km0) {
                     const int k = __ffs(km0) - 1;
-                    km0 &= km0 - 1;
                     ybuf[n0][k][g]     = s[0];
                     ybuf[n0][k][g + 8] = s[2];
                 }
             }
             if (n1 < MaxM) {
-                std::uint32_t km1 = std::uint32_t(um >> (8 * n1)) & 0xffu;
-                while (km1) {
+                const std::uint32_t km1 = std::uint32_t(um >> (8 * n1)) & 0xffu;
+                if (km1) {
                     const int k = __ffs(km1) - 1;
-                    km1 &= km1 - 1;
                     ybuf[n1][k][g]     = s[1];
                     ybuf[n1][k][g + 8] = s[3];
                 }
