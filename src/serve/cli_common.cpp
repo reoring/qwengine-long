@@ -109,6 +109,8 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
+    } else if (arg == "--gpu-snapshots") {
+        options.gpu_snapshots = true;
     } else if (arg == "--device") {
         options.device = parse_nonnegative_int(value("--device"), "device");
     } else if (arg == "--chat-template") {
@@ -169,6 +171,7 @@ std::string engine_flags_usage() {
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --gpu-snapshots           reserve all snapshot slots in VRAM (default: pinned host)\n"
            "  --device N                CUDA device (default 0)\n"
            "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";
 }

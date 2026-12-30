@@ -341,7 +341,8 @@ void Engine::Impl::start_runtime() {
                                    engine::SpeculationController::kMaxLookupDrafts));
     controller_ = std::make_unique<engine::SpeculationController>(
         to_mode(options.speculative.backend), max_mtp, max_look);
-    sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    sessions_ = std::make_unique<engine::SessionStore>(options.snapshots, rt_->snapshot_bytes(),
+                                                       options.gpu_snapshots);
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -361,7 +362,7 @@ void Engine::Impl::start_runtime() {
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
         rt_->vision_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
-    memory.state_bytes          = rt_->state().bytes();
+    memory.state_bytes          = rt_->state().bytes() + sessions_->device_bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
     memory.host_embed_bytes     = rt_->weights().host_bytes();
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();
@@ -376,6 +377,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
     } catch (...) {
         runner_.reset();
         rt_.reset();
+        sessions_.reset();
         ready->set_exception(std::current_exception());
         return;
     }
@@ -414,7 +416,8 @@ void Engine::Impl::run(std::promise<void>* ready) {
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
     runner_.reset();
-    rt_.reset();
+    rt_.reset();  // Drain the stream before releasing the final asynchronous snapshot.
+    sessions_.reset();
 }
 
 void Engine::Impl::publish_stats() {
@@ -598,9 +601,12 @@ void Engine::Impl::process(RequestState& rq) {
         // Prefill.
         const auto t_prefill = Clock::now();
         model::PrefillHooks hooks;
+        // Checkpoint completed chunks, never split a forward pass for a snapshot.
+        std::int32_t last_checkpoint = reused;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) {
+            if (position < n && position - last_checkpoint >= engine::kSnapshotInterval) {
                 sessions_->take(*rt_);
+                last_checkpoint = position;
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};

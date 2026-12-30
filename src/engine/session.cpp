@@ -10,6 +10,12 @@
 
 namespace qwengine::engine {
 
+SessionStore::SessionStore(std::uint32_t slots, std::size_t slot_bytes, bool gpu)
+    : slots_(slots), slot_bytes_(slot_bytes), device_(gpu ? slots * slot_bytes : 0) {
+    spdlog::info("Session snapshots: {} slots of {} bytes in {}", slots, slot_bytes,
+                 gpu ? "VRAM" : "pinned host memory (lazy)");
+}
+
 std::size_t common_prefix(std::span<const std::int32_t> a,
                           std::span<const std::int32_t> b) noexcept {
     const std::size_t n = std::min(a.size(), b.size());
@@ -40,7 +46,7 @@ std::int32_t SessionStore::restore_best(model::ModelRuntime& rt, std::size_t lcp
     if (!index) return 0;
     Entry& entry   = entries_[*index];
     entry.last_use = ++clock_;
-    rt.restore_from(entry.buffer->data(), entry.position, entry.history);
+    rt.restore_from(entry.buffer, entry.position, entry.history);
     rt.set_rope_delta(entry.rope_delta);
     return entry.position;
 }
@@ -55,19 +61,22 @@ bool SessionStore::take(model::ModelRuntime& rt) {
     }
     if (target == nullptr) {
         if (entries_.size() < slots_) {
-            std::unique_ptr<PinnedHostBuffer> buffer;
+            void* buffer;
             if (!free_.empty()) {
-                buffer = std::move(free_.back());
+                buffer = free_.back();
                 free_.pop_back();
+            } else if (device_.p) {
+                // No free list: every allocated slot so far is still live.
+                buffer = static_cast<unsigned char*>(device_.p) + entries_.size() * slot_bytes_;
             } else {
                 try {
-                    buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
+                    buffer = host_.emplace_back(slot_bytes_).data();
                 } catch (const std::exception& error) {
                     spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
                     return false;
                 }
             }
-            entries_.push_back(Entry{.buffer = std::move(buffer)});
+            entries_.push_back(Entry{.buffer = buffer});
             target = &entries_.back();
         } else {
             target = &*std::min_element(entries_.begin(), entries_.end(),
@@ -76,7 +85,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
                                         });
         }
     }
-    rt.snapshot_to(target->buffer->data());
+    rt.snapshot_to(target->buffer);
     target->position   = position;
     target->rope_delta = rt.rope_delta();
     target->history    = rt.ngram_history();
@@ -87,7 +96,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
 void SessionStore::drop_above(std::int32_t position) {
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->position > position) {
-            free_.push_back(std::move(it->buffer));
+            free_.push_back(it->buffer);
             it = entries_.erase(it);
         } else {
             ++it;
@@ -101,13 +110,6 @@ std::optional<std::int32_t> SessionStore::newest_position() const noexcept {
         if (!best || e.position > *best) best = e.position;
     }
     return best;
-}
-
-std::size_t SessionStore::pinned_bytes() const noexcept {
-    std::size_t bytes = 0;
-    for (const Entry& e : entries_) bytes += e.buffer->size();
-    for (const auto& b : free_) bytes += b->size();
-    return bytes;
 }
 
 } // namespace qwengine::engine

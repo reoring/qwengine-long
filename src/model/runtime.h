@@ -148,8 +148,9 @@ public:
 
     // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
     [[nodiscard]] std::size_t snapshot_bytes() const;
-    void snapshot_to(void* host) const;
-    void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
+    // Pinned host or device slots. Copies and subsequent state accesses are ordered on stream_.
+    void snapshot_to(void* buffer) const;
+    void restore_from(const void* buffer, int32_t position, const io::NgramHistory& history);
 
     [[nodiscard]] std::string summary() const;
 
@@ -168,6 +169,7 @@ private:
     DeviceBuffer vision_embed_buf_;
     std::unique_ptr<io::PleStore> ple_store_;
     std::unique_ptr<ModelState> state_;
+    std::vector<ModelState::Region> snapshot_regions_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     MappedHostBuffer ple_buf_;

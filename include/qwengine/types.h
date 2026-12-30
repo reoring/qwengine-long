@@ -95,6 +95,7 @@ struct EngineOptions {
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;
+    bool gpu_snapshots = false;  // reserve session slots in VRAM instead of lazy pinned host buffers
 };
 
 enum class SamplingMode : std::uint8_t {

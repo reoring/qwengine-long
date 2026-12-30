@@ -146,6 +146,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.has_mtp     = options_.mtp;
         sopt.has_dflash  = has_dflash;
         state_           = std::make_unique<ModelState>(sopt);
+        snapshot_regions_ = state_->snapshot_regions();
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
@@ -340,10 +341,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     note_dflash_tokens(tokens);
     std::size_t done = 0;
     while (done < tokens.size()) {
-        int32_t T =
+        const int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
-        // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
-        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
@@ -476,35 +475,29 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
 
 std::size_t ModelRuntime::snapshot_bytes() const {
     std::size_t total = 0;
-    for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
+    for (const auto& r : snapshot_regions_) total += (r.bytes + 255) / 256 * 256;
     return total;
 }
 
-void ModelRuntime::snapshot_to(void* host) const {
-    auto* dst = static_cast<unsigned char*>(host);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
+void ModelRuntime::snapshot_to(void* buffer) const {
+    auto* dst = static_cast<unsigned char*>(buffer);
+    for (const auto& r : snapshot_regions_) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDefault, stream_));
         dst += (r.bytes + 255) / 256 * 256;
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-void ModelRuntime::restore_from(const void* host, int32_t position,
+void ModelRuntime::restore_from(const void* buffer, int32_t position,
                                 const io::NgramHistory& history) {
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("snapshot position");
     }
-    const auto* src = static_cast<const unsigned char*>(host);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
-        CUDA_CHECK(cudaMemcpyAsync(r.data, src, r.bytes, cudaMemcpyHostToDevice, stream_));
+    const auto* src = static_cast<const unsigned char*>(buffer);
+    for (const auto& r : snapshot_regions_) {
+        CUDA_CHECK(cudaMemcpyAsync(r.data, src, r.bytes, cudaMemcpyDefault, stream_));
         src += (r.bytes + 255) / 256 * 256;
     }
-    const kernels::GdnStepControl control{0, 0, 0, 0};
-    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
-                               cudaMemcpyHostToDevice, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    CUDA_CHECK(cudaMemsetAsync(state_->gdn_control(), 0, sizeof(kernels::GdnStepControl), stream_));
     position_  = position;
     history_   = history;
     last_rows_ = 0;

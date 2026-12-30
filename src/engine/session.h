@@ -20,8 +20,8 @@
 #include "core/arena.h"
 #include "io/ple_store.h"
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -46,14 +46,14 @@ inline constexpr std::int32_t kSnapshotInterval = 4096;
 
 class SessionStore {
 public:
-    explicit SessionStore(std::uint32_t slots) : slots_(slots) {}
+    SessionStore(std::uint32_t slots, std::size_t slot_bytes, bool gpu);
 
     struct Entry {
         std::int32_t position   = 0;
         std::int32_t rope_delta = 0;
         io::NgramHistory history{};
         std::uint64_t last_use = 0;
-        std::unique_ptr<PinnedHostBuffer> buffer;
+        void* buffer = nullptr;  // owned by the store, independent of entry order
     };
 
     // Restores into `rt` the best snapshot for a prompt (see the reuse rule); returns the restored
@@ -61,8 +61,8 @@ public:
     std::int32_t restore_best(model::ModelRuntime& rt, std::size_t lcp, std::size_t prompt_len);
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
-    // otherwise uses a free slot (pinned buffer allocated lazily) or evicts the least recently
-    // used one. Returns false when no pinned buffer could be allocated.
+    // otherwise uses a free slot or evicts the least recently used one.
+    // Returns false when no pinned buffer could be allocated.
     bool take(model::ModelRuntime& rt);
 
     // Drops snapshots with position > `position` (their state is past a divergence point).
@@ -74,13 +74,17 @@ public:
         return static_cast<std::uint32_t>(entries_.size());
     }
     [[nodiscard]] std::optional<std::int32_t> newest_position() const noexcept;
-    [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept { return host_.size() * slot_bytes_; }
+    [[nodiscard]] std::size_t device_bytes() const noexcept { return device_.bytes; }
 
 private:
     std::uint32_t slots_;
+    std::size_t slot_bytes_;
+    DeviceBuffer device_;
+    std::vector<PinnedHostBuffer> host_;
     std::uint64_t clock_ = 0;
     std::vector<Entry> entries_;
-    std::vector<std::unique_ptr<PinnedHostBuffer>> free_;
+    std::vector<void*> free_;
 };
 
 } // namespace qwengine::engine

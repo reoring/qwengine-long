@@ -83,6 +83,14 @@ QWENGINE_DFLASH_DRAFT_TEMP_SCALE=0.70 ./scripts/serve-long.sh --ctx 524288 --dfl
 
 This scales the draft temperature, not the target model's sampling temperature. In `--spec auto`, after a stretch of rejected drafts, the controller periodically retries a full DFlash2 block when plain decoding wins. It leaves winning prompt lookups and short end-of-request blocks alone. The benchmark below uses the launcher's original 1M defaults.
 
+### Prefill and session snapshots
+
+Pass `--prefill-chunk 8192 --gpu-snapshots` to `serve-long.sh` to process up to 8,192 tokens per prefill step and keep the six session snapshots in VRAM. `--snapshots N` controls the number of slots. GPU storage is reserved at startup; omit `--gpu-snapshots` to allocate pinned host buffers on demand.
+
+Progress and cancellation are checked after each chunk. Intermediate snapshots use completed chunk boundaries at least 4,096 tokens apart. A larger chunk can increase the work repeated on a prefix hit. This remains a single-sequence cache, not independent KV storage for multiple sessions.
+
+With a fresh server and the default slot count, run `python3 tests/test_prefill.py --chunk 8192` to check the actual chunk widths and greedy replay after eviction. Use the same chunk size when comparing host and GPU snapshots; changing the chunk size can change floating-point rounding.
+
 ## Reproduce the comparison
 
 ```sh
