@@ -2,6 +2,7 @@
 // qwengine: token tiles on grid.x (weights fetched once per call); row policies (SwiGLU pair rows);
 // the finished FP32 tile is staged in shared memory and emitted through any qwengine output policy
 // (elementwise, pairs, 4-row groups) in 8-row vectors.
+// qwengine-long: vectorize E4M3 widening at the shared-memory swizzle granularity.
 #pragma once
 
 // Large-T row-scaled E4M3 weight x BF16 activation Tensor Core GEMM.
@@ -121,7 +122,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
 
     const auto stage_activation = [&](int stage, int k_tile) {
         const int k_begin = k_tile * BK;
-#pragma unroll 1
+#pragma unroll
         for (int item = tid; item < BN * (BK / 8); item += THREADS) {
             const int local_token = item / (BK / 8);
             const int k8          = item - local_token * (BK / 8);
@@ -144,7 +145,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
 
     const auto stage_codes = [&](int k_tile) {
         const int k_begin = k_tile * BK;
-#pragma unroll 1
+#pragma unroll
         for (int item = tid; item < BM * (BK / 16); item += THREADS) {
             const int local_row = item / (BK / 16);
             const int chunk     = item - local_row * (BK / 16);
@@ -156,18 +157,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     };
 
     const auto widen_codes = [&]() {
-        const int half      = lane >> 4;
-        const int half_lane = lane & 15;
-        for (int row_pair = warp * 2; row_pair < BM; row_pair += Schedule::kWarps * 2) {
-            const int row = row_pair + half;
+        // The swizzle permutes groups of eight columns, preserving the order
+        // within a group. One 64-bit load widens to one aligned 128-bit store.
 #pragma unroll
-            for (int col32 = 0; col32 < BK; col32 += 32) {
-                const int col         = col32 + half_lane * 2;
-                const unsigned packed = static_cast<unsigned>(
-                    *reinterpret_cast<const std::uint16_t*>(&code_shared[row * BK + col]));
-                const unsigned widened = fp8_e4m3x2_to_bf16x2_bits(packed);
-                store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
-            }
+        for (int item = tid; item < BM * (BK / 8); item += THREADS) {
+            const int row = item / (BK / 8);
+            const int col = item % (BK / 8) * 8;
+            const uint2 packed = load_vec<uint2>(code_shared + item * 8);
+            const uint4 widened = make_uint4(fp8_e4m3x2_to_bf16x2_bits(packed.x),
+                                              fp8_e4m3x2_to_bf16x2_bits(packed.x >> 16),
+                                              fp8_e4m3x2_to_bf16x2_bits(packed.y),
+                                              fp8_e4m3x2_to_bf16x2_bits(packed.y >> 16));
+            store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
         }
     };
 
@@ -176,7 +177,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     cp_commit();
 
     constexpr int kTiles = K / BK;
-#pragma unroll 1
+    // Larger warp tiles need their registers for accumulators.
+    constexpr int kTileUnroll = WM == 32 && WN == 32 ? 2 : 1;
+#pragma unroll kTileUnroll
     for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
         const int stage = k_tile % Schedule::kActivationStages;
         cp_wait<0>();

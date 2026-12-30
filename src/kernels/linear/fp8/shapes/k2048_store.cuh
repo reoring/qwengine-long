@@ -45,7 +45,10 @@ void launch_a16(const Fp8Call& call) {
     if constexpr (N <= 2048) {
         launch_fp8_a16_narrow<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
     } else {
-        launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
+        // Wide QKV and PLE projections reuse each widened weight across 64 tokens per warp.
+        using Wide = Fp8A16GemmSchedule<64, 128, 64, 32, 64, 2, 2>;
+        launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>,
+                           Fp8A16GemmTile64, Wide>(call);
     }
 }
 

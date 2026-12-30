@@ -129,7 +129,7 @@ void launch_fp8_a16_gemm(const Fp8Call& call) {
 // Prefill A16 GEMM schedules (64-row tiles divide every registered N, incl. 320 and the SwiGLU
 // half 640): 64-token tiles up to T = 64, 128-token tiles above.
 using Fp8A16GemmTile64  = Fp8A16GemmSchedule<64, 64, 64, 64, 16, 2, 2>;
-using Fp8A16GemmTile128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
+using Fp8A16GemmTile128 = Fp8A16GemmSchedule<64, 128, 64, 32, 32, 2, 2>;
 // Narrow-N shapes (N <= 2560) at medium T: 32 x 32 tiles multiply the CTA count (a 64 x 64 grid
 // leaves most SMs idle below T = 256); the 128-wide K step halves the per-tile latency chain when
 // the grid is smallest (T <= 64).

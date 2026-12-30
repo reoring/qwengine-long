@@ -105,6 +105,45 @@ void test_ple_dequant() {
     require(max_err < 1e-6, "ple_dequant mismatch");
 }
 
+// A one-hot input selects one exact weight per row. Exercise all eight positions
+// of the vectorized load, the last K tile, and both full and partial token tiles.
+void test_fp8_prefill_columns() {
+    constexpr int N = 9216, K = 2048, T = 129;
+    std::vector<uint8_t> codes(N * K);
+    std::vector<__nv_bfloat16> scales(N), x(T * K, __float2bfloat16(0));
+    for (int row = 0; row < N; ++row) {
+        scales[row] = __float2bfloat16((row % 3 + 1) * 0.25f);
+        for (int col = 0; col < K; ++col) {
+            codes[row * K + col] = (row * 17 + col * 31) % 127 | (((row + col) & 1) << 7);
+        }
+    }
+    const auto column = [](int t) { return t == T - 1 ? K - 1 : (t * 137) % K; };
+    for (int t = 0; t < T; ++t) x[t * K + column(t)] = __float2bfloat16(1);
+    DeviceBuffer dc(codes.size()), ds(N * sizeof(__nv_bfloat16));
+    DeviceBuffer dx(x.size() * sizeof(__nv_bfloat16)), dy(T * N * sizeof(__nv_bfloat16));
+    dc.copy_from_host(codes.data(), dc.bytes);
+    ds.copy_from_host(scales.data(), ds.bytes);
+    dx.copy_from_host(x.data(), dx.bytes);
+    Fp8RowWeight w{static_cast<const uint8_t*>(dc.p), static_cast<const __nv_bfloat16*>(ds.p), N, K};
+    std::vector<__nv_bfloat16> y(T * N);
+    for (int tokens : {17, 64, 65, 128, T}) {
+        dy.fill(0xff);
+        linear_fp8(static_cast<const __nv_bfloat16*>(dx.p), tokens, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(dy.p)), nullptr, 0, nullptr,
+                   Fp8LinearPath::A16);
+        dy.copy_to_host(y.data(), dy.bytes);
+        for (int t = 0; t < tokens; ++t) {
+            for (int row = 0; row < N; ++row) {
+                __nv_fp8_e4m3 code;
+                code.__x = codes[row * K + column(t)];
+                const auto expected = __float2bfloat16(float(code) * float(scales[row]));
+                require(float(y[t * N + row]) == float(expected), "wrong FP8 prefill column");
+            }
+        }
+        if (tokens < T) require(std::isnan(float(y[tokens * N])), "write past token tail");
+    }
+}
+
 void test_gr_norm_down_equivalence() {
     // Compare fused gr_norm_down against unfused gr_norm + linear_fp8(256, 8192, SiluQuarter).
     constexpr int T = 4;
@@ -189,6 +228,7 @@ int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_ple_dequant();
+    test_fp8_prefill_columns();
     test_gr_norm_down_equivalence();
     std::cout << "PASS\n";
     return 0;

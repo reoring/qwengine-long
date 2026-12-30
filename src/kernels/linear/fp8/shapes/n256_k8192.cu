@@ -26,10 +26,19 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 }
 using Gemm      = Fp8A16GemmSchedule<32, 64, 64, 32, 16, 2, 4, Cache::cg, Cache::cg, true>;
 using GemmSmall = Fp8A16GemmSchedule<32, 32, 128, 32, 8, 2, 4, Cache::cg, Cache::cg, true>;
+
+void launch_a16(const Fp8Call& call) {
+    // At small T the 256 output rows need smaller tiles to occupy enough SMs.
+    if (call.tokens >= 4096) {
+        return launch_fp8_a16_gemm<Geometry, kKind, Fp8A16GemmTile128>(call);
+    }
+    launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>,
+                       GemmSmall, Gemm, 256>(call);
+}
 } // namespace
 
 const Fp8ShapeEntry kFp8N256K8192{
-    256, 8192, kKind, launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>, GemmSmall, Gemm, 256>,
+    256, 8192, kKind, launch_a16,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64Schedule>,
     kFp8AutoNeverA8};
 } // namespace qwengine::kernels::detail
